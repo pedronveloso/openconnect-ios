@@ -6,6 +6,8 @@ Add a server by address, select a bundled CyberFly list, or preview an AnyConnec
 
 Control Center and Shortcuts can resume an existing session. Open the app to start a fresh sign-in. Changes to server or destination routing settings apply on the next connection.
 
+[Website](https://tunnel.pnvdigital.com/) · [Privacy Policy](https://tunnel.pnvdigital.com/privacy/)
+
 ## Build
 
 Requires Xcode with the iOS SDK, XcodeGen, and pkg-config. The current dependency build targets an arm64 iPhone, with iOS 18.4 as the minimum deployment version.

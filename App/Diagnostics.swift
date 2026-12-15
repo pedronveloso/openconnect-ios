@@ -155,6 +155,9 @@ struct AboutView: View {
             }
 
             Section {
+                Link(destination: URL(string: "https://tunnel.pnvdigital.com/privacy/")!) {
+                    Label("Privacy Policy", systemImage: "hand.raised")
+                }
                 NavigationLink {
                     CreditsView()
                 } label: {
