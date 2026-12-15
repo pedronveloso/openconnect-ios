@@ -55,8 +55,12 @@ struct ContentView: View {
                             }
                         }
                         section("Network checks") {
-                            Link("Check IP and location", destination: URL(string: "https://www.whatismyip.com/")!)
-                            Link("Run speed test", destination: URL(string: "https://speed.cloudflare.com/")!)
+                            Link(destination: URL(string: "https://www.whatismyip.com/")!) {
+                                networkCheckLabel("Check IP and location")
+                            }
+                            Link(destination: URL(string: "https://speed.cloudflare.com/")!) {
+                                networkCheckLabel("Run speed test")
+                            }
                         }
                     }
                     .padding()
@@ -254,6 +258,13 @@ struct ContentView: View {
                 .padding(8)
                 .background(Color(uiColor: .secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 22))
         }
+    }
+
+    private func networkCheckLabel(_ title: String) -> some View {
+        Text(title)
+            .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+            .padding(.horizontal, 8)
+            .contentShape(Rectangle())
     }
 
     private func labeledValue(_ title: String, value: String, icon: String) -> some View {
