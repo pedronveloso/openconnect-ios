@@ -16,12 +16,28 @@ final class VPNController: ObservableObject {
     @Published private(set) var snapshot: TunnelSnapshot?
     @Published private(set) var rates = (received: 0.0, sent: 0.0)
     @Published private(set) var starting = false
+    @Published var showsPrivacyDisclosure = false
     @Published private(set) var activeProfile: VPNProfile?
 
     var selected: VPNProfile? { profiles.first { $0.id == selectedID } }
+    struct RouteTestSession: Equatable {
+        let profileID: UUID
+        let connectedAt: Date
+        let address: String
+    }
+
+    var directRouteSession: RouteTestSession? {
+        guard isConnected, let profile = activeProfile, profile.routing.mode == .mainlandChinaDirect,
+              let snapshot else { return nil }
+        return RouteTestSession(profileID: profile.id, connectedAt: snapshot.connectedAt, address: snapshot.address)
+    }
+
     private var polling: Task<Void, Never>?
+    private var initialServiceRefresh: Task<Void, Never>?
+    private var serviceRefreshSession: Date?
     private var previousSample: (TunnelSnapshot, Date)?
     private var submittedPromptID: UUID?
+    private static let privacyDisclosureKey = "acceptedVPNPrivacyDisclosureV1"
 
     func save(_ profile: VPNProfile) {
         if let index = profiles.firstIndex(where: { $0.id == profile.id }) { profiles[index] = profile }
@@ -86,6 +102,132 @@ final class VPNController: ObservableObject {
         return false
     }
 
+    func eligibleDirectRoutes(_ results: [RouteProbe.Result], session: RouteTestSession) -> [SavedDirectRoute] {
+        guard session == directRouteSession, let protected = snapshot?.protectedRouteAddresses else { return [] }
+        let protectedAddresses = Set(protected)
+        var seen = Set<SavedDirectRoute>()
+        return results.compactMap(\.directRoute).filter {
+            !protectedAddresses.contains($0.address) && seen.insert($0).inserted
+        }
+    }
+
+    /// Save in one Keychain write, then ask the extension to reload the saved list.
+    func addDirectRoutes(_ results: [RouteProbe.Result], session: RouteTestSession) async throws -> Bool {
+        let incoming = eligibleDirectRoutes(results, session: session)
+        guard !incoming.isEmpty else { throw DirectRouteError.stale }
+        let saved = try SavedDirectRoute.load(profileID: session.profileID)
+        var known = Set(saved)
+        let additions = incoming.filter { known.insert($0).inserted }
+        guard known.count <= 128 else { throw DirectRouteError.limit }
+        if !additions.isEmpty {
+            try SavedDirectRoute.save(saved + additions, profileID: session.profileID)
+        }
+        await initialServiceRefresh?.value
+        return await updateMainlandServiceRoutes(nil, session: session)
+    }
+
+    /// The caller saves the removal first so both an on-demand start and this
+    /// live refresh see the same list.
+    func applyDirectRouteRemoval(profileID: UUID) async -> Bool {
+        guard let session = directRouteSession, session.profileID == profileID else { return true }
+        await initialServiceRefresh?.value
+        let addresses = await resolvedServiceAddresses(profileID: profileID)
+        return await updateMainlandServiceRoutes(addresses.sorted(), session: session)
+    }
+
+    func reconnectForDirectRoutes(profileID: UUID) async -> Bool {
+        guard let profile = profiles.first(where: { $0.id == profileID }),
+              profile.routing.mode == .mainlandChinaDirect, selectedID == profileID,
+              !isBusy, let connection = manager?.connection else { return false }
+        if isConnected {
+            guard activeProfile?.id == profileID else { return false }
+            await disconnect()
+            await VPNQuickControl.wait(connection, whileIn: [.connected, .disconnecting, .reasserting], upTo: 8)
+        }
+        guard !Task.isCancelled, selectedID == profileID,
+              [.disconnected, .invalid].contains(connection.status) else { return false }
+        await connect()
+        let deadline = Date().addingTimeInterval(160)
+        while !Task.isCancelled, selectedID == profileID, Date() < deadline {
+            if directRouteSession?.profileID == profileID { return true }
+            if !isBusy && !isConnected { return false }
+            try? await Task.sleep(for: .milliseconds(200))
+        }
+        return false
+    }
+
+    enum DirectRouteError: LocalizedError {
+        case stale, limit
+
+        var errorDescription: String? {
+            switch self {
+            case .stale: "These results no longer match the active VPN. Run the test again."
+            case .limit: "This profile already has the maximum number of saved routes. Remove a saved route and try again."
+            }
+        }
+    }
+
+    private func resolvedServiceAddresses(profileID: UUID) async -> Set<String> {
+        let saved = (try? SavedDirectRoute.load(profileID: profileID)) ?? []
+        return await RouteProbe.resolveMainlandServices(saved: saved)
+    }
+
+    /// Refresh from the phone's resolver, then check new connections. A CDN
+    /// can return another address on the next lookup, so retry with exact
+    /// destinations observed through the VPN as well as the DNS answers.
+    func refreshAndTestMainlandRoutes(snapshot: TunnelSnapshot) async -> (results: [RouteProbe.Result], updated: Bool) {
+        await initialServiceRefresh?.value
+        guard let session = directRouteSession, session.connectedAt == snapshot.connectedAt,
+              session.address == snapshot.address else { return ([], false) }
+        let hosts = MainlandChinaRoutes.presets.map(\.1)
+        let vpnAddresses = RouteProbe.vpnAddresses(snapshot.address)
+        var routes = await resolvedServiceAddresses(profileID: session.profileID)
+        var observations: [RouteProbe.Result] = []
+        var updated = false
+
+        for attempt in 1...4 {
+            guard !Task.isCancelled, session == directRouteSession else { break }
+            if !routes.isEmpty {
+                guard await updateMainlandServiceRoutes(routes.sorted(), session: session) else { break }
+                updated = true
+            }
+            observations = await RouteProbe.run(hosts, vpnAddresses: vpnAddresses)
+            if observations.allSatisfy({ $0.outcome == .direct }) || attempt == 4 { break }
+
+            var next = routes
+            for result in observations where result.outcome == .vpn {
+                if let ip = result.remoteIP, let route = MainlandChinaRoutes.serviceHostRoute(ip),
+                   next.count < MainlandChinaRoutes.maximumServiceAddresses {
+                    next.insert(route.address)
+                }
+            }
+            guard next != routes else { break }
+            routes = next
+        }
+        if observations.isEmpty, !Task.isCancelled, session == directRouteSession {
+            observations = await RouteProbe.run(hosts, vpnAddresses: vpnAddresses)
+        }
+        return (observations, updated)
+    }
+
+    private func refreshServicesOnConnection(_ sample: TunnelSnapshot) {
+        guard let session = directRouteSession, serviceRefreshSession != sample.connectedAt else { return }
+        serviceRefreshSession = sample.connectedAt
+        initialServiceRefresh?.cancel()
+        initialServiceRefresh = Task {
+            let addresses = await resolvedServiceAddresses(profileID: session.profileID)
+            guard !Task.isCancelled, !addresses.isEmpty else { return }
+            _ = await updateMainlandServiceRoutes(addresses.sorted(), session: session)
+        }
+    }
+
+    private func updateMainlandServiceRoutes(_ addresses: [String]?, session: RouteTestSession) async -> Bool {
+        guard !Task.isCancelled, session == directRouteSession else { return false }
+        return await message(.updateMainlandServiceRoutes(
+            profileID: session.profileID, connectedAt: session.connectedAt, addresses: addresses
+        )) == Data([1])
+    }
+
     private func message(_ message: TunnelMessage) async -> Data? {
         guard let session = manager?.connection as? NETunnelProviderSession,
               let data = try? JSONEncoder().encode(message) else { return nil }
@@ -108,6 +250,7 @@ final class VPNController: ObservableObject {
                     }
                     if let sample = state.snapshot {
                         snapshot = sample
+                        refreshServicesOnConnection(sample)
                         let now = Date()
                         if let (previous, date) = previousSample,
                            previous.connectedAt == sample.connectedAt,
@@ -184,11 +327,22 @@ final class VPNController: ObservableObject {
 
     // MARK: Actions
 
+    func acceptPrivacyDisclosure() async {
+        guard showsPrivacyDisclosure else { return }
+        UserDefaults.standard.set(true, forKey: Self.privacyDisclosureKey)
+        showsPrivacyDisclosure = false
+        await connect()
+    }
+
     func connect() async {
         lastError = nil
         await load()
         guard let profile = selected else { return lastError = "Add a VPN profile first." }
         guard !starting, ![.connected, .reasserting].contains(status) else { return }
+        guard UserDefaults.standard.bool(forKey: Self.privacyDisclosureKey) else {
+            showsPrivacyDisclosure = true
+            return
+        }
         starting = true
         defer {
             starting = false
@@ -342,7 +496,11 @@ final class VPNController: ObservableObject {
         proto.providerBundleIdentifier = AppConfig.tunnelBundleID
         proto.serverAddress = profile.server
         proto.username = nil
-        proto.providerConfiguration = [AppConfig.profileKey: try JSONEncoder().encode(profile)]
+        var configuration = [AppConfig.profileKey: try JSONEncoder().encode(profile)]
+        if profile.routing.mode == .mainlandChinaDirect {
+            configuration[MainlandChinaRoutes.configurationKey] = try MainlandChinaRouteStore.tunnelPayload()
+        }
+        proto.providerConfiguration = configuration
         proto.disconnectOnSleep = false
         m.protocolConfiguration = proto
         m.localizedDescription = profile.name
@@ -451,6 +609,9 @@ final class VPNController: ObservableObject {
             prompt = nil
             snapshot = nil
             previousSample = nil
+            initialServiceRefresh?.cancel()
+            initialServiceRefresh = nil
+            serviceRefreshSession = nil
             submittedPromptID = nil
             rates = (0, 0)
         }

@@ -1,0 +1,35 @@
+# Curated using V2Fly Domain List Community (MIT).
+# https://github.com/v2fly/domain-list-community/tree/ed62611d7bee44136a630e233c29e4cd07cf155c/data
+# Exact hostnames only. The ten existing test hosts are included separately.
+# WeChat / tencent
+weixin.qq.com
+servicewechat.com
+# Alipay / alibaba
+www.alipay.com
+alipayobjects.com
+# DiDi / didi
+didichuxing.com
+didi.cn
+xiaojukeji.com
+# Taobao / alibaba
+www.taobao.com
+taobaocdn.com
+# Douyin / douyin
+www.douyin.com
+www.iesdouyin.com
+# Amap / amap
+www.amap.com
+webapi.amap.com
+# Pinduoduo / pinduoduo
+www.pinduoduo.com
+www.yangkeduo.com
+# JD.com / jd
+www.jd.com
+m.jd.com
+img10.360buyimg.com
+# QQ / tencent
+www.qq.com
+qzone.qq.com
+# Meituan / meituan
+www.meituan.com
+i.meituan.com

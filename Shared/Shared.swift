@@ -2,7 +2,19 @@ import Foundation
 import Security
 
 enum AppConfig {
-    static var buildDescription: String { "ConnectAnytime \(versionDescription)" }
+    static let displayName = bundleString("PNVAppName")
+    static let bundleID = bundleString("PNVAppBundleID")
+    static let tunnelBundleID = bundleString("TunnelBundleID")
+
+    private static func bundleString(_ key: String) -> String {
+        guard let value = Bundle.main.object(forInfoDictionaryKey: key) as? String,
+              !value.isEmpty, !value.contains("$(") else {
+            preconditionFailure("Missing app configuration: \(key)")
+        }
+        return value
+    }
+
+    static var buildDescription: String { "\(displayName) \(versionDescription)" }
 
     static var versionDescription: String {
         let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "unknown"
@@ -10,14 +22,12 @@ enum AppConfig {
         return "\(version) (build \(build))"
     }
 
-    static let tunnelBundleID = Bundle.main.object(forInfoDictionaryKey: "TunnelBundleID") as? String
-        ?? "com.muunkk.connectanytime.tunnel"
     static let profileKey = "profile"
     static let interactiveStartKey = "interactive"
     /// Start-tunnel option set by the app for user-initiated connects.
     static let manualStartKey = "manual"
     /// Control Center toggle identifier.
-    static let controlKind = "com.muunkk.connectanytime.vpn"
+    static let controlKind = "\(bundleID).vpn"
 }
 
 /// Whether you last turned the VPN off, from the app or Control Center. Until you
@@ -48,7 +58,7 @@ enum SavedSessionItem {
 /// Generic-password items in the Keychain group the app and its extensions share.
 /// Readable after first unlock so auto-connect works with the phone locked.
 enum KeychainItem {
-    private static let service = "connectanytime"
+    private static let service = AppConfig.bundleID
 
     private static var accessGroup: String {
         Bundle.main.object(forInfoDictionaryKey: "KeychainGroup") as? String ?? ""
@@ -64,11 +74,20 @@ enum KeychainItem {
     }
 
     static func read(_ account: String) -> String? {
-        var q = base(account)
-        q[kSecReturnData as String] = true
-        var out: AnyObject?
-        guard SecItemCopyMatching(q as CFDictionary, &out) == errSecSuccess, let d = out as? Data else { return nil }
-        return String(data: d, encoding: .utf8)
+        try? readChecked(account)
+    }
+
+    static func readChecked(_ account: String) throws -> String? {
+        var query = base(account)
+        query[kSecReturnData as String] = true
+        var result: AnyObject?
+        let status = SecItemCopyMatching(query as CFDictionary, &result)
+        if status == errSecItemNotFound { return nil }
+        guard status == errSecSuccess, let data = result as? Data,
+              let value = String(data: data, encoding: .utf8) else {
+            throw CocoaError(.fileReadUnknown)
+        }
+        return value
     }
 
     /// Replaces the item in place, so a reader in another process never sees it missing
@@ -112,7 +131,7 @@ enum KeychainItem {
 enum ActivityLog {
     private static let account = "activity"
     private static let maxLines = 300
-    private static let writes = DispatchQueue(label: "connectanytime.activity", qos: .utility)
+    private static let writes = DispatchQueue(label: "\(AppConfig.bundleID).activity", qos: .utility)
     /// Lines not yet saved. Only touched on `writes`.
     nonisolated(unsafe) private static var pending: [String] = []
 

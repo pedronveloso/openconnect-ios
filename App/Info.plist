@@ -5,7 +5,7 @@
 	<key>CFBundleDevelopmentRegion</key>
 	<string>$(DEVELOPMENT_LANGUAGE)</string>
 	<key>CFBundleDisplayName</key>
-	<string>ConnectAnytime</string>
+	<string>$(PNV_APP_NAME)</string>
 	<key>CFBundleExecutable</key>
 	<string>$(EXECUTABLE_NAME)</string>
 	<key>CFBundleIdentifier</key>
@@ -22,6 +22,14 @@
 	<string>$(CURRENT_PROJECT_VERSION)</string>
 	<key>KeychainGroup</key>
 	<string>$(KEYCHAIN_GROUP)</string>
+	<key>NSLocalNetworkUsageDescription</key>
+	<string>PNV Tunnel uses local network access when you test a destination on your local network.</string>
+	<key>PNVAppBundleID</key>
+	<string>$(PNV_APP_BUNDLE_ID)</string>
+	<key>PNVAppName</key>
+	<string>$(PNV_APP_NAME)</string>
+	<key>TunnelBundleID</key>
+	<string>$(PNV_TUNNEL_BUNDLE_ID)</string>
 	<key>UILaunchScreen</key>
 	<dict/>
 	<key>UISupportedInterfaceOrientations</key>

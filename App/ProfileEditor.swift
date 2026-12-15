@@ -131,7 +131,7 @@ struct ProfileEditor: View {
 
     private var valid: Bool {
         let dpd = profile.advanced.dpd
-        return VPNProfile.address(profile.server) != nil && (!profile.routing.custom || profile.routing.routes != nil) &&
+        return VPNProfile.address(profile.server) != nil && profile.routing.isValid &&
             (dpd.isEmpty || Int32(dpd).map { $0 > 0 } == true)
     }
 
@@ -195,33 +195,116 @@ struct RoutingEditor: View {
                 } footer: {
                     Text("Changes apply on the next connection.")
                 }
+                Section {
+                    if profile.routing.mode == .mainlandChinaDirect {
+                        NavigationLink("Saved direct routes") { SavedDirectRoutesView(profileID: profile.id) }
+                    }
+                    NavigationLink("Test active routes") { RouteTestView() }
+                }
             }
             .navigationTitle("Routing")
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) { Button("Cancel") { dismiss() } }
                 ToolbarItem(placement: .confirmationAction) {
                     Button("Save") { save(profile); dismiss() }
-                        .disabled(profile.routing.custom && profile.routing.routes == nil)
+                        .disabled(!profile.routing.isValid)
                 }
             }
         }
     }
 }
 
+private struct SavedDirectRoutesView: View {
+    @EnvironmentObject private var vpn: VPNController
+    @State private var routes: [SavedDirectRoute] = []
+    @State private var status: String?
+    @State private var updating = false
+    let profileID: UUID
+
+    var body: some View {
+        List {
+            if routes.isEmpty && status == nil {
+                Text("Use Test routes to save destinations that went through the VPN.")
+                    .foregroundStyle(.secondary)
+            }
+            ForEach(routes) { route in
+                VStack(alignment: .leading) {
+                    Text(route.hostname ?? route.address)
+                    if route.hostname != nil { Text(route.address).foregroundStyle(.secondary) }
+                }
+            }
+            .onDelete(perform: remove)
+            .deleteDisabled(updating)
+            if let status { Text(status).foregroundStyle(.secondary) }
+        }
+        .navigationTitle("Saved direct routes")
+        .toolbar { EditButton().disabled(updating || routes.isEmpty) }
+        .task {
+            do { routes = try SavedDirectRoute.load(profileID: profileID) }
+            catch { status = "Couldn’t load saved routes." }
+        }
+    }
+
+    private func remove(at offsets: IndexSet) {
+        var remaining = routes
+        remaining.remove(atOffsets: offsets)
+        do {
+            try SavedDirectRoute.save(remaining, profileID: profileID)
+            routes = remaining
+            status = nil
+        } catch {
+            status = error.localizedDescription
+            return
+        }
+        updating = true
+        Task {
+            let applied = await vpn.applyDirectRouteRemoval(profileID: profileID)
+            status = applied ? nil : "Routes removed. Reconnect to apply the change."
+            updating = false
+        }
+    }
+}
+
 private struct RoutingFields: View {
     @Binding var routing: VPNProfile.Routing
+    @State private var refreshing = false
+    @State private var refreshResult: String?
+
     var body: some View {
-        Picker("Routes", selection: $routing.custom) {
-            Text("Automatic").tag(false)
-            Text("Selected networks").tag(true)
+        Picker("Routes", selection: $routing.mode) {
+            Text("Automatic").tag(VPNProfile.Routing.Mode.automatic)
+            Text("Selected networks").tag(VPNProfile.Routing.Mode.selectedNetworks)
+            Text("Mainland China goes direct").tag(VPNProfile.Routing.Mode.mainlandChinaDirect)
         }
-        if routing.custom {
+        if routing.mode == .selectedNetworks {
             TextField("Route networks", text: $routing.networks, prompt: Text("10.15.0.0/16, fd00::/64"), axis: .vertical)
                 .autocorrectionDisabled().textInputAutocapitalization(.never)
             if routing.routes == nil {
                 Text("Enter at least one valid IP address or subnet.").font(.footnote).foregroundStyle(.secondary)
             }
             Toggle("DNS uses VPN", isOn: $routing.vpnDNS)
+        } else if routing.mode == .mainlandChinaDirect {
+            Text("Listed mainland China IPs and specific service addresses go direct. Other traffic follows the VPN server’s routes and DNS.")
+                .font(.footnote)
+                .foregroundStyle(.secondary)
+            Button("Refresh mainland China routes") {
+                refreshing = true
+                refreshResult = nil
+                Task {
+                    defer { refreshing = false }
+                    do {
+                        try await MainlandChinaRouteStore.refresh()
+                        refreshResult = "Route list updated. Reconnect to apply it."
+                    } catch {
+                        refreshResult = "Couldn’t refresh the list. The current list is still available."
+                    }
+                }
+            }
+            .disabled(refreshing)
+            if refreshing { ProgressView("Refreshing routes…") }
+            if let refreshResult {
+                Text(refreshResult).font(.footnote).foregroundStyle(.secondary)
+            }
         }
     }
 }

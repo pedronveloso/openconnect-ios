@@ -6,10 +6,10 @@ import WidgetKit
 /// Connect/disconnect using the VPN configuration the app already saved.
 /// Used by the Control Center toggle, which runs outside the app.
 enum VPNQuickControl {
-    private static let logger = Logger(subsystem: "com.muunkk.connectanytime", category: "control")
+    private static let logger = Logger(subsystem: AppConfig.bundleID, category: "control")
 
     struct NotSetUp: LocalizedError {
-        var errorDescription: String? { "Open ConnectAnytime to set up the VPN first." }
+        var errorDescription: String? { "Open \(AppConfig.displayName) to set up the VPN first." }
     }
 
     static func manager() async -> NETunnelProviderManager? {

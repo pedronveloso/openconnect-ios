@@ -134,7 +134,7 @@ struct AboutView: View {
                         .font(.largeTitle)
                         .foregroundStyle(Color.vpnTint)
                         .accessibilityHidden(true)
-                    Text("OpenConnect")
+                    Text(AppConfig.displayName)
                         .font(.largeTitle.bold())
                         .accessibilityAddTraits(.isHeader)
                     Text("Made by Pedro Veloso")
@@ -143,6 +143,10 @@ struct AboutView: View {
                         .foregroundStyle(.secondary)
                     Text("for my friend's, J&S 🐮")
                         .font(.body.italic())
+                        .padding(.top, 4)
+                    Text("Independent VPN client for Cisco AnyConnect gateways. Built with OpenConnect.")
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
                         .padding(.top, 4)
                     Text(AppConfig.versionDescription)
                         .font(.footnote)
@@ -186,6 +190,9 @@ private struct CreditsView: View {
                        url: "https://gitlab.com/openconnect/openconnect")
                 credit("OpenSSL", detail: "The OpenSSL Project and contributors · Apache-2.0",
                        url: "https://github.com/openssl/openssl")
+                NavigationLink("License notices") {
+                    LicenseNoticesView()
+                }
             }
         }
         .navigationTitle("Credits & Licenses")
@@ -207,6 +214,40 @@ private struct CreditsView: View {
                     .accessibilityHidden(true)
             }
         }
+    }
+}
+
+private struct LicenseNoticesView: View {
+    private let notices = [
+        ("ConnectAnytime · MIT", "ConnectAnytime-MIT"),
+        ("OpenConnect · LGPL-2.1", "OpenConnect-LGPL-2.1"),
+        ("OpenSSL · Apache-2.0", "OpenSSL-Apache-2.0"),
+        ("China Operator IP · MIT", "China-Operator-IP-MIT"),
+        ("V2Fly Domain List Community · MIT", "V2Fly-Domain-List-MIT"),
+    ]
+
+    var body: some View {
+        List(notices, id: \.1) { notice in
+            NavigationLink(notice.0) {
+                ScrollView {
+                    Text(verbatim: licenseText(notice.1))
+                        .textSelection(.enabled)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding()
+                }
+                .navigationTitle(notice.0)
+                .navigationBarTitleDisplayMode(.inline)
+            }
+        }
+        .navigationTitle("License Notices")
+    }
+
+    private func licenseText(_ name: String) -> String {
+        guard let url = Bundle.main.url(forResource: name, withExtension: "txt"),
+              let text = try? String(contentsOf: url, encoding: .utf8) else {
+            return "License notice unavailable."
+        }
+        return text
     }
 }
 

@@ -1,6 +1,6 @@
-name: ConnectAnytime
+name: PNVTunnel
 options:
-  bundleIdPrefix: com.muunkk
+  bundleIdPrefix: com.pnvdigital
   deploymentTarget:
     iOS: "18.4"
 configFiles:
@@ -11,44 +11,62 @@ settings:
     SWIFT_VERSION: "5.0"
     CODE_SIGN_STYLE: Automatic
     MARKETING_VERSION: "0.1.1"
-    CURRENT_PROJECT_VERSION: "2"
-    KEYCHAIN_GROUP: "$(AppIdentifierPrefix)com.muunkk.connectanytime.shared"
+    CURRENT_PROJECT_VERSION: "1"
+    PNV_APP_NAME: PNV Tunnel
+    PNV_APP_BUNDLE_ID: com.pnvdigital.tunnel
+    PNV_TUNNEL_BUNDLE_ID: "$(PNV_APP_BUNDLE_ID).packet-tunnel"
+    KEYCHAIN_GROUP: "$(AppIdentifierPrefix)$(PNV_APP_BUNDLE_ID).shared"
 targets:
-  ConnectAnytime:
+  PNVTunnel:
     type: application
     platform: iOS
-    sources: [App, Shared]
+    sources:
+      - path: App
+        excludes: [PrivacyPolicy.md, PrivacyInfo.xcprivacy]
+      - Shared
+      - path: App/PrivacyPolicy.md
+        buildPhase: resources
+      - path: App/PrivacyInfo.xcprivacy
+        buildPhase: resources
     dependencies:
-      - target: ConnectAnytimeTunnel
-      - target: ConnectAnytimeWidgets
+      - target: PNVPacketTunnel
+      - target: PNVTunnelControls
     settings:
       base:
-        PRODUCT_BUNDLE_IDENTIFIER: com.muunkk.connectanytime
+        PRODUCT_BUNDLE_IDENTIFIER: "$(PNV_APP_BUNDLE_ID)"
         TARGETED_DEVICE_FAMILY: "1"
-        INFOPLIST_KEY_CFBundleDisplayName: ConnectAnytime
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
     info:
       path: App/Info.plist
       properties:
-        CFBundleDisplayName: ConnectAnytime
+        CFBundleDisplayName: "$(PNV_APP_NAME)"
+        PNVAppName: "$(PNV_APP_NAME)"
+        PNVAppBundleID: "$(PNV_APP_BUNDLE_ID)"
+        TunnelBundleID: "$(PNV_TUNNEL_BUNDLE_ID)"
         KeychainGroup: "$(KEYCHAIN_GROUP)"
         CFBundleShortVersionString: "$(MARKETING_VERSION)"
         CFBundleVersion: "$(CURRENT_PROJECT_VERSION)"
+        NSLocalNetworkUsageDescription: PNV Tunnel uses local network access when you test a destination on your local network.
         UILaunchScreen: {}
         UISupportedInterfaceOrientations: [UIInterfaceOrientationPortrait]
     entitlements:
-      path: App/ConnectAnytime.entitlements
+      path: App/PNVTunnel.entitlements
       properties:
         com.apple.developer.networking.networkextension: [packet-tunnel-provider]
         com.apple.developer.networking.wifi-info: true
         keychain-access-groups: ["$(KEYCHAIN_GROUP)"]
-  ConnectAnytimeTunnel:
+  PNVPacketTunnel:
     type: app-extension
     platform: iOS
-    sources: [Tunnel, Shared]
+    sources:
+      - path: Tunnel
+        excludes: [PrivacyInfo.xcprivacy]
+      - Shared
+      - path: Tunnel/PrivacyInfo.xcprivacy
+        buildPhase: resources
     settings:
       base:
-        PRODUCT_BUNDLE_IDENTIFIER: com.muunkk.connectanytime.tunnel
+        PRODUCT_BUNDLE_IDENTIFIER: "$(PNV_TUNNEL_BUNDLE_ID)"
         SWIFT_OBJC_BRIDGING_HEADER: Tunnel/Tunnel-Bridging-Header.h
         HEADER_SEARCH_PATHS: "$(SRCROOT)/Vendor/out/include"
         LIBRARY_SEARCH_PATHS: "$(SRCROOT)/Vendor/out/lib"
@@ -57,7 +75,10 @@ targets:
     info:
       path: Tunnel/Info.plist
       properties:
-        CFBundleDisplayName: ConnectAnytime Tunnel
+        CFBundleDisplayName: "$(PNV_APP_NAME) Packet Tunnel"
+        PNVAppName: "$(PNV_APP_NAME)"
+        PNVAppBundleID: "$(PNV_APP_BUNDLE_ID)"
+        TunnelBundleID: "$(PNV_TUNNEL_BUNDLE_ID)"
         KeychainGroup: "$(KEYCHAIN_GROUP)"
         CFBundleShortVersionString: "$(MARKETING_VERSION)"
         CFBundleVersion: "$(CURRENT_PROJECT_VERSION)"
@@ -65,28 +86,31 @@ targets:
           NSExtensionPointIdentifier: com.apple.networkextension.packet-tunnel
           NSExtensionPrincipalClass: "$(PRODUCT_MODULE_NAME).PacketTunnelProvider"
     entitlements:
-      path: Tunnel/ConnectAnytimeTunnel.entitlements
+      path: Tunnel/PNVPacketTunnel.entitlements
       properties:
         com.apple.developer.networking.networkextension: [packet-tunnel-provider]
         keychain-access-groups: ["$(KEYCHAIN_GROUP)"]
-  ConnectAnytimeWidgets:
+  PNVTunnelControls:
     type: app-extension
     platform: iOS
     sources: [Widgets, Shared]
     settings:
       base:
-        PRODUCT_BUNDLE_IDENTIFIER: com.muunkk.connectanytime.widgets
+        PRODUCT_BUNDLE_IDENTIFIER: "$(PNV_APP_BUNDLE_ID).widgets"
     info:
       path: Widgets/Info.plist
       properties:
-        CFBundleDisplayName: ConnectAnytime
+        CFBundleDisplayName: "$(PNV_APP_NAME)"
+        PNVAppName: "$(PNV_APP_NAME)"
+        PNVAppBundleID: "$(PNV_APP_BUNDLE_ID)"
+        TunnelBundleID: "$(PNV_TUNNEL_BUNDLE_ID)"
         KeychainGroup: "$(KEYCHAIN_GROUP)"
         CFBundleShortVersionString: "$(MARKETING_VERSION)"
         CFBundleVersion: "$(CURRENT_PROJECT_VERSION)"
         NSExtension:
           NSExtensionPointIdentifier: com.apple.widgetkit-extension
     entitlements:
-      path: Widgets/ConnectAnytimeWidgets.entitlements
+      path: Widgets/PNVTunnelControls.entitlements
       properties:
         com.apple.developer.networking.networkextension: [packet-tunnel-provider]
         keychain-access-groups: ["$(KEYCHAIN_GROUP)"]

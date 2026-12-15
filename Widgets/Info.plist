@@ -5,7 +5,7 @@
 	<key>CFBundleDevelopmentRegion</key>
 	<string>$(DEVELOPMENT_LANGUAGE)</string>
 	<key>CFBundleDisplayName</key>
-	<string>ConnectAnytime</string>
+	<string>$(PNV_APP_NAME)</string>
 	<key>CFBundleExecutable</key>
 	<string>$(EXECUTABLE_NAME)</string>
 	<key>CFBundleIdentifier</key>
@@ -27,5 +27,11 @@
 		<key>NSExtensionPointIdentifier</key>
 		<string>com.apple.widgetkit-extension</string>
 	</dict>
+	<key>PNVAppBundleID</key>
+	<string>$(PNV_APP_BUNDLE_ID)</string>
+	<key>PNVAppName</key>
+	<string>$(PNV_APP_NAME)</string>
+	<key>TunnelBundleID</key>
+	<string>$(PNV_TUNNEL_BUNDLE_ID)</string>
 </dict>
 </plist>

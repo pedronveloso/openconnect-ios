@@ -55,6 +55,11 @@ struct ContentView: View {
                             }
                         }
                         section("Network checks") {
+                            NavigationLink {
+                                RouteTestView()
+                            } label: {
+                                networkCheckLabel("Test routes")
+                            }
                             Link(destination: URL(string: "https://www.whatismyip.com/")!) {
                                 networkCheckLabel("Check IP and location")
                             }
@@ -71,7 +76,7 @@ struct ContentView: View {
                 }
             }
             .background(Color(uiColor: .systemGroupedBackground))
-            .navigationTitle("OpenConnect")
+            .navigationTitle(AppConfig.displayName)
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItemGroup(placement: .topBarTrailing) {
@@ -109,6 +114,27 @@ struct ContentView: View {
             }
         }
         .tint(.vpnTint)
+        .sheet(isPresented: $vpn.showsPrivacyDisclosure) {
+            NavigationStack {
+                PrivacyPolicyView()
+                    .safeAreaInset(edge: .bottom) {
+                        Button("Continue to Connect") {
+                            Task { await vpn.acceptPrivacyDisclosure() }
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .disabled(!PrivacyPolicyView.isAvailable)
+                        .controlSize(.large)
+                        .padding()
+                        .frame(maxWidth: .infinity)
+                        .background(.regularMaterial)
+                    }
+                    .toolbar {
+                        ToolbarItem(placement: .cancellationAction) {
+                            Button("Cancel") { vpn.showsPrivacyDisclosure = false }
+                        }
+                    }
+            }
+        }
         .task { await vpn.load(); await handleQuickStart() }
         .onChange(of: scenePhase) { _, phase in
             if phase == .active {
@@ -125,12 +151,8 @@ struct ContentView: View {
     }
 
     @ViewBuilder private var connection: some View {
-        if let prompt = vpn.prompt, prompt.fingerprint == nil {
-            LoginCard(prompt: prompt, canSave: vpn.selected?.rememberCredentials == true,
-                      submit: vpn.answer, cancel: vpn.disconnect)
-                .id(prompt.id)
-        } else if let prompt = vpn.prompt, let fingerprint = prompt.fingerprint {
-            certificateCard(prompt, fingerprint: fingerprint)
+        if let prompt = vpn.prompt {
+            VPNAuthenticationCard(prompt: prompt)
         } else if let profile = vpn.selected {
             statusCard((vpn.isConnected || vpn.status == .reasserting) ? vpn.activeProfile ?? profile : profile)
         } else {
@@ -192,22 +214,6 @@ struct ContentView: View {
         .padding(22)
         .frame(maxWidth: .infinity)
         .background(color.opacity(0.19), in: RoundedRectangle(cornerRadius: 30))
-    }
-
-    private func certificateCard(_ prompt: TunnelPrompt, fingerprint: String) -> some View {
-        VStack(alignment: .leading, spacing: 10) {
-            Label("Certificate warning", systemImage: "exclamationmark.shield").font(.title2.bold())
-            Text(prompt.message ?? "")
-            Text("Continue only if you know this fingerprint.")
-            Text(fingerprint).font(.system(.footnote, design: .monospaced)).textSelection(.enabled)
-            Button("Copy fingerprint") { UIPasteboard.general.string = fingerprint }
-            Button("Just once") { Task { _ = await vpn.answer(.init(id: prompt.id, trust: "once")) } }
-            Button("Always connect") { Task { _ = await vpn.answer(.init(id: prompt.id, trust: "always")) } }
-            Button("Don’t connect", role: .destructive) { Task { _ = await vpn.answer(.init(id: prompt.id, trust: "reject")) } }
-        }
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .padding(20)
-        .background(.orange.opacity(0.15), in: RoundedRectangle(cornerRadius: 26))
     }
 
     private func profileRow(_ profile: VPNProfile) -> some View {
@@ -297,6 +303,37 @@ private func action(_ title: String, perform: @escaping () -> Void) -> some View
     .buttonStyle(.borderedProminent)
     .buttonBorderShape(.capsule)
     .controlSize(.large)
+}
+
+struct VPNAuthenticationCard: View {
+    @EnvironmentObject private var vpn: VPNController
+    let prompt: TunnelPrompt
+
+    var body: some View {
+        if let fingerprint = prompt.fingerprint {
+            certificateCard(prompt, fingerprint: fingerprint)
+        } else {
+            LoginCard(prompt: prompt, canSave: vpn.selected?.rememberCredentials == true,
+                      submit: vpn.answer, cancel: vpn.disconnect)
+                .id(prompt.id)
+        }
+    }
+
+    private func certificateCard(_ prompt: TunnelPrompt, fingerprint: String) -> some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Label("Certificate warning", systemImage: "exclamationmark.shield").font(.title2.bold())
+            Text(prompt.message ?? "")
+            Text("Continue only if you know this fingerprint.")
+            Text(fingerprint).font(.system(.footnote, design: .monospaced)).textSelection(.enabled)
+            Button("Copy fingerprint") { UIPasteboard.general.string = fingerprint }
+            Button("Just once") { Task { _ = await vpn.answer(.init(id: prompt.id, trust: "once")) } }
+            Button("Always connect") { Task { _ = await vpn.answer(.init(id: prompt.id, trust: "always")) } }
+            Button("Don’t connect", role: .destructive) { Task { _ = await vpn.answer(.init(id: prompt.id, trust: "reject")) } }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(20)
+        .background(.orange.opacity(0.15), in: RoundedRectangle(cornerRadius: 26))
+    }
 }
 
 private struct LoginCard: View {

@@ -32,9 +32,34 @@ struct VPNProfile: Codable, Identifiable, Hashable {
     }
 
     struct Routing: Codable, Hashable {
+        enum Mode: CaseIterable, Hashable {
+            case automatic, selectedNetworks, mainlandChinaDirect
+        }
+
         var custom = false
         var networks = ""
         var vpnDNS = true
+        // Optional so profiles saved before the preset can still be decoded.
+        private var mainlandChinaDirect: Bool?
+
+        init(custom: Bool = false, networks: String = "", vpnDNS: Bool = true) {
+            self.custom = custom
+            self.networks = networks
+            self.vpnDNS = vpnDNS
+        }
+
+        var mode: Mode {
+            get {
+                if mainlandChinaDirect == true { return .mainlandChinaDirect }
+                return custom ? .selectedNetworks : .automatic
+            }
+            set {
+                custom = newValue == .selectedNetworks
+                mainlandChinaDirect = newValue == .mainlandChinaDirect ? true : nil
+            }
+        }
+
+        var isValid: Bool { mode != .selectedNetworks || routes != nil }
 
         var routes: [VPNSubnet]? {
             let entries = networks.split(whereSeparator: { $0 == "," || $0.isWhitespace })
@@ -43,6 +68,7 @@ struct VPNProfile: Codable, Identifiable, Hashable {
         }
 
         var summary: String {
+            if mode == .mainlandChinaDirect { return "Custom routing" }
             guard custom, let routes else { return "Use routes from the VPN server" }
             return "\(routes.count) \(routes.count == 1 ? "network" : "networks") use the VPN"
         }
@@ -71,6 +97,7 @@ struct VPNProfile: Codable, Identifiable, Hashable {
     func forget() {
         for key in [credentialKey, pinKey, tokenKey] { KeychainItem.delete(key) }
         SavedSessionItem.clear(for: id)
+        SavedDirectRoute.forget(profileID: id)
     }
 }
 
@@ -155,11 +182,13 @@ struct TunnelSnapshot: Codable {
     var connectedAt: Date
     var received: UInt64 = 0
     var sent: UInt64 = 0
+    var protectedRouteAddresses: [String]?
 }
 
 enum TunnelMessage: Codable {
     case status
     case answer(TunnelReply)
+    case updateMainlandServiceRoutes(profileID: UUID, connectedAt: Date, addresses: [String]?)
 }
 
 struct TunnelState: Codable {

@@ -2,7 +2,7 @@ import AppIntents
 import SwiftUI
 
 @main
-struct ConnectAnytimeApp: App {
+struct PNVTunnelApp: App {
     var body: some Scene {
         WindowGroup {
             ContentView()
@@ -14,7 +14,7 @@ struct ConnectAnytimeApp: App {
 // MARK: - Shortcuts, Siri, Action button
 
 struct ConnectVPNIntent: AppIntent {
-    static let title: LocalizedStringResource = "Connect VPN"
+    static let title: LocalizedStringResource = "Connect PNV Tunnel"
     static let openAppWhenRun = true
     // Require Face ID / passcode when run from the lock screen or Siri on a locked phone.
     static let authenticationPolicy: IntentAuthenticationPolicy = .requiresAuthentication
@@ -26,7 +26,7 @@ struct ConnectVPNIntent: AppIntent {
 }
 
 struct DisconnectVPNIntent: AppIntent {
-    static let title: LocalizedStringResource = "Disconnect VPN"
+    static let title: LocalizedStringResource = "Disconnect PNV Tunnel"
     // Require Face ID / passcode when run from the lock screen or Siri on a locked phone.
     static let authenticationPolicy: IntentAuthenticationPolicy = .requiresAuthentication
     func perform() async throws -> some IntentResult {
@@ -37,7 +37,7 @@ struct DisconnectVPNIntent: AppIntent {
 }
 
 struct ToggleVPNIntent: AppIntent {
-    static let title: LocalizedStringResource = "Toggle VPN"
+    static let title: LocalizedStringResource = "Toggle PNV Tunnel"
     static let openAppWhenRun = true
     // Require Face ID / passcode when run from the lock screen or Siri on a locked phone.
     static let authenticationPolicy: IntentAuthenticationPolicy = .requiresAuthentication
@@ -47,13 +47,13 @@ struct ToggleVPNIntent: AppIntent {
     }
 }
 
-struct ConnectAnytimeShortcuts: AppShortcutsProvider {
+struct PNVTunnelShortcuts: AppShortcutsProvider {
     static var appShortcuts: [AppShortcut] {
         AppShortcut(intent: ToggleVPNIntent(), phrases: ["Toggle \(.applicationName)"],
-                    shortTitle: "Toggle VPN", systemImageName: "network")
+                    shortTitle: "Toggle PNV Tunnel", systemImageName: "network")
         AppShortcut(intent: ConnectVPNIntent(), phrases: ["Connect \(.applicationName)"],
-                    shortTitle: "Connect VPN", systemImageName: "network")
+                    shortTitle: "Connect PNV Tunnel", systemImageName: "network")
         AppShortcut(intent: DisconnectVPNIntent(), phrases: ["Disconnect \(.applicationName)"],
-                    shortTitle: "Disconnect VPN", systemImageName: "network.slash")
+                    shortTitle: "Disconnect PNV Tunnel", systemImageName: "network.slash")
     }
 }
