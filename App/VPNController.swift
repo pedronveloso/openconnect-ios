@@ -10,8 +10,120 @@ final class VPNController: ObservableObject {
 
     @Published private(set) var status: NEVPNStatus = .invalid
     @Published private(set) var lastError: String?
-    @Published var netID: String { didSet { UserDefaults.standard.set(netID, forKey: "netID") } }
-    @Published var server: String { didSet { UserDefaults.standard.set(server, forKey: "server") } }
+    @Published private(set) var profiles: [VPNProfile] = []
+    @Published private(set) var selectedID: UUID?
+    @Published private(set) var prompt: TunnelPrompt?
+    @Published private(set) var snapshot: TunnelSnapshot?
+    @Published private(set) var rates = (received: 0.0, sent: 0.0)
+    @Published private(set) var starting = false
+    @Published private(set) var activeProfile: VPNProfile?
+
+    var selected: VPNProfile? { profiles.first { $0.id == selectedID } }
+    private var polling: Task<Void, Never>?
+    private var previousSample: (TunnelSnapshot, Date)?
+    private var submittedPromptID: UUID?
+
+    func save(_ profile: VPNProfile) {
+        if let index = profiles.firstIndex(where: { $0.id == profile.id }) { profiles[index] = profile }
+        else {
+            profiles.append(profile)
+            if selectedID == nil { selectedID = profile.id }
+        }
+        persistProfiles()
+    }
+
+    func delete(_ profile: VPNProfile) {
+        guard selectedID != profile.id || (!isConnected && !isBusy) else { return }
+        profiles.removeAll { $0.id == profile.id }
+        profile.forget()
+        for suffix in [".ca", ".certificate", ".key"] { KeychainItem.delete(profile.id.uuidString + suffix) }
+        if selectedID == profile.id { selectedID = profiles.first?.id }
+        inOrder {
+            if let manager = self.manager,
+               let configuration = manager.protocolConfiguration as? NETunnelProviderProtocol,
+               let data = configuration.providerConfiguration?[AppConfig.profileKey] as? Data,
+               (try? JSONDecoder().decode(VPNProfile.self, from: data).id) == profile.id {
+                KeychainItem.delete(SavedSessionItem.account)
+                try? await manager.removeFromPreferences()
+                if let observer = self.observer { NotificationCenter.default.removeObserver(observer) }
+                self.manager = nil
+                await self.load()
+            }
+        }
+        persistProfiles()
+    }
+
+    private func persistProfiles() {
+        if let data = try? JSONEncoder().encode(profiles) { UserDefaults.standard.set(data, forKey: "profiles") }
+        UserDefaults.standard.set(selectedID?.uuidString, forKey: "selectedProfile")
+    }
+
+    func connect(to profile: VPNProfile) async {
+        guard profiles.contains(where: { $0.id == profile.id }) else { return }
+        if (isConnected || isBusy), selectedID != profile.id {
+            await disconnect()
+            if let manager {
+                await VPNQuickControl.wait(manager.connection, whileIn: [.connected, .reasserting, .connecting, .disconnecting], upTo: 8)
+                guard [.invalid, .disconnected].contains(manager.connection.status) else {
+                    lastError = "The current VPN is still stopping. Try switching again in a moment."
+                    return
+                }
+            }
+        }
+        if selectedID != profile.id { KeychainItem.delete(SavedSessionItem.account) }
+        selectedID = profile.id
+        persistProfiles()
+        await connect()
+    }
+
+    func answer(_ reply: TunnelReply) async -> Bool {
+        guard prompt?.id == reply.id else { return false }
+        if await message(.answer(reply)) == Data([1]) {
+            submittedPromptID = reply.id
+            if prompt?.id == reply.id { prompt = nil }
+            return true
+        }
+        return false
+    }
+
+    private func message(_ message: TunnelMessage) async -> Data? {
+        guard let session = manager?.connection as? NETunnelProviderSession,
+              let data = try? JSONEncoder().encode(message) else { return nil }
+        return await withCheckedContinuation { continuation in
+            do { try session.sendProviderMessage(data) { continuation.resume(returning: $0) } }
+            catch { continuation.resume(returning: nil) }
+        }
+    }
+
+    private func pollTunnel() {
+        guard polling == nil, isConnected || isBusy else { return }
+        polling = Task { @MainActor in
+            defer { polling = nil }
+            while !Task.isCancelled, isConnected || isBusy {
+                if let data = await message(.status),
+                   let state = try? JSONDecoder().decode(TunnelState.self, from: data),
+                   isConnected || isBusy {
+                    if state.prompt?.id != submittedPromptID, prompt?.id != state.prompt?.id {
+                        prompt = state.prompt
+                    }
+                    if let sample = state.snapshot {
+                        snapshot = sample
+                        let now = Date()
+                        if let (previous, date) = previousSample,
+                           previous.connectedAt == sample.connectedAt,
+                           sample.received >= previous.received, sample.sent >= previous.sent {
+                            let seconds = max(0.1, now.timeIntervalSince(date))
+                            rates = (Double(sample.received - previous.received) * 8 / seconds,
+                                     Double(sample.sent - previous.sent) * 8 / seconds)
+                        }
+                        previousSample = (sample, now)
+                    }
+                }
+                try? await Task.sleep(for: .milliseconds(500))
+            }
+        }
+    }
+
     @Published private(set) var autoNetworks: [String] {
         didSet {
             UserDefaults.standard.set(autoNetworks, forKey: "autoNetworks")
@@ -26,7 +138,6 @@ final class VPNController: ObservableObject {
             if stayConnected { armOnDemandIfConnected() } // already connected: keep it up from now
         }
     }
-    @Published private(set) var hasPassword = SharedKeychain.hasPassword
 
     private var manager: NETunnelProviderManager?
     private var observer: NSObjectProtocol?
@@ -39,20 +150,25 @@ final class VPNController: ObservableObject {
     private static let onDemandRulesVersion = 2
 
     private init() {
-        netID = UserDefaults.standard.string(forKey: "netID") ?? ""
-        server = UserDefaults.standard.string(forKey: "server") ?? AppConfig.defaultServer
-        autoNetworks = UserDefaults.standard.stringArray(forKey: "autoNetworks") ?? []
-        stayConnected = UserDefaults.standard.object(forKey: "stayConnected") as? Bool ?? true
+        let defaults = UserDefaults.standard
+        if let data = defaults.data(forKey: "profiles") {
+            profiles = (try? JSONDecoder().decode([VPNProfile].self, from: data)) ?? []
+        }
+        selectedID = defaults.string(forKey: "selectedProfile").flatMap(UUID.init(uuidString:))
+        autoNetworks = defaults.stringArray(forKey: "autoNetworks") ?? []
+        stayConnected = defaults.object(forKey: "stayConnected") as? Bool ?? true
+        if selected == nil { selectedID = profiles.first?.id }
     }
 
     var isConnected: Bool { status == .connected }
-    var isBusy: Bool { [.connecting, .disconnecting, .reasserting].contains(status) }
+    var isBusy: Bool { starting || [.connecting, .disconnecting, .reasserting].contains(status) }
 
     func load() async {
         guard manager == nil else { return }
         let existing = (try? await NETunnelProviderManager.loadAllFromPreferences())?.first
         manager = existing ?? NETunnelProviderManager()
         observeStatus()
+        pollTunnel()
         if existing != nil, UserDefaults.standard.integer(forKey: "onDemandRulesVersion") < Self.onDemandRulesVersion {
             inOrder { await self.applyOnDemand() } // records the version once saved
         }
@@ -71,16 +187,20 @@ final class VPNController: ObservableObject {
     func connect() async {
         lastError = nil
         await load()
-        guard !netID.trimmingCharacters(in: .whitespaces).isEmpty else { return lastError = "Enter your NetID first." }
-        guard hasPassword else { return lastError = "Save your password first." }
-        guard ![.connected, .reasserting].contains(status) else { return }
+        guard let profile = selected else { return lastError = "Add a VPN profile first." }
+        guard !starting, ![.connected, .reasserting].contains(status) else { return }
+        starting = true
+        defer {
+            starting = false
+            refresh()
+        }
         ConnectIntent.set(disconnected: false)
         var started: NEVPNConnection?
         await inOrder {
             guard let m = self.manager else { return }
             guard await self.mayStartLogin(m) else { return }
             do {
-                let m = try await self.savedManager() // saves on-demand off
+                let m = try await self.savedManager(profile) // saves on-demand off
                 // iOS may have an automatic attempt under way (it can only rejoin); a start
                 // sent while one is running or stopping is ignored.
                 let settled = await VPNQuickControl.settle(m.connection)
@@ -92,7 +212,8 @@ final class VPNController: ObservableObject {
                 }
                 // Auto-connect stays off until the VPN is up (see armOnDemandIfConnected).
                 try (m.connection as? NETunnelProviderSession)?
-                    .startTunnel(options: [AppConfig.manualStartKey: true as NSNumber])
+                    .startTunnel(options: [AppConfig.manualStartKey: true as NSNumber, AppConfig.interactiveStartKey: true as NSNumber])
+                self.pollTunnel()
                 // Until iOS reports the start, so a Connect queued behind this one sees it.
                 await VPNQuickControl.wait(m.connection, whileIn: [.disconnected, .invalid])
                 started = m.connection
@@ -190,12 +311,6 @@ final class VPNController: ObservableObject {
         if isConnected || isBusy { await disconnect() } else { await connect() }
     }
 
-    func savePassword(_ password: String) {
-        guard !password.isEmpty else { return }
-        hasPassword = SharedKeychain.save(password)
-        if !hasPassword { lastError = "Couldn't save the password to the Keychain." }
-    }
-
     func addAutoNetwork(_ ssid: String) {
         let name = ssid.trimmingCharacters(in: .whitespaces)
         guard !name.isEmpty, !autoNetworks.contains(name) else { return }
@@ -219,17 +334,18 @@ final class VPNController: ObservableObject {
 
     /// Saves the configuration with auto-connect off, for a manual start. Connect
     /// turns it back on once the VPN is up.
-    private func savedManager() async throws -> NETunnelProviderManager {
+    private func savedManager(_ profile: VPNProfile) async throws -> NETunnelProviderManager {
         await load()
         let m = manager!
         try? await m.loadFromPreferences() // pick up changes from the toggle; fails if never saved
         let proto = (m.protocolConfiguration as? NETunnelProviderProtocol) ?? NETunnelProviderProtocol()
         proto.providerBundleIdentifier = AppConfig.tunnelBundleID
-        proto.serverAddress = server.trimmingCharacters(in: .whitespaces)
-        proto.username = netID.trimmingCharacters(in: .whitespaces)
+        proto.serverAddress = profile.server
+        proto.username = nil
+        proto.providerConfiguration = [AppConfig.profileKey: try JSONEncoder().encode(profile)]
         proto.disconnectOnSleep = false
         m.protocolConfiguration = proto
-        m.localizedDescription = "NYU Shanghai VPN"
+        m.localizedDescription = profile.name
         m.isEnabled = true
         m.onDemandRules = onDemandRules()
         m.isOnDemandEnabled = false
@@ -307,6 +423,7 @@ final class VPNController: ObservableObject {
     private func observeStatus() {
         guard let m = manager else { return }
         status = m.connection.status
+        updateActiveProfile(m)
         observer = NotificationCenter.default.addObserver(
             forName: .NEVPNStatusDidChange, object: m.connection, queue: .main
         ) { [weak self] _ in
@@ -314,10 +431,29 @@ final class VPNController: ObservableObject {
         }
     }
 
+    private func updateActiveProfile(_ manager: NETunnelProviderManager) {
+        guard let protocolConfiguration = manager.protocolConfiguration as? NETunnelProviderProtocol,
+              let data = protocolConfiguration.providerConfiguration?[AppConfig.profileKey] as? Data else {
+            activeProfile = nil
+            return
+        }
+        activeProfile = try? JSONDecoder().decode(VPNProfile.self, from: data)
+    }
+
     private func statusChanged() {
         guard let m = manager else { return }
         let old = status
         status = m.connection.status
+        updateActiveProfile(m)
+        if isConnected || isBusy {
+            pollTunnel()
+        } else {
+            prompt = nil
+            snapshot = nil
+            previousSample = nil
+            submittedPromptID = nil
+            rates = (0, 0)
+        }
         if status != .connecting, rulesSavePending {
             rulesSavePending = false
             inOrder { await self.applyOnDemand() }
@@ -325,10 +461,11 @@ final class VPNController: ObservableObject {
         if VPNQuickControl.mayArm(status) { armOnDemandIfConnected() }
         if [.disconnected, .connecting].contains(status) { disarmIfNothingToRejoin() }
         VPNQuickControl.reloadControl()
-        if status == .disconnected, old != .disconnected {
+        if status == .disconnected, old != .disconnected, !ConnectIntent.disconnected {
             m.connection.fetchLastDisconnectError { error in
                 Task { @MainActor in
-                    if let error, (error as NSError).domain != NEVPNConnectionErrorDomain || (error as NSError).code != 0 {
+                    if !ConnectIntent.disconnected, [.disconnected, .invalid].contains(self.status),
+                       let error, (error as NSError).domain != NEVPNConnectionErrorDomain || (error as NSError).code != 0 {
                         self.lastError = error.localizedDescription
                     }
                 }

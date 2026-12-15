@@ -2,6 +2,7 @@
 
 #include <openconnect.h>
 #include <Security/Security.h>
+#include <openssl/pem.h>
 #include <errno.h>
 #include <netdb.h>
 #include <signal.h>
@@ -18,12 +19,16 @@
 struct ocb_session {
     struct openconnect_info *vpn;
     int cmd_fd;
-    char *user, *password, *second;
+    ocb_auth_fn auth;
+    ocb_trust_fn trust;
+    ocb_stats_fn stats;
+    bool dtls;
+    char *ca;
+    char *sni;
     char *server;
     ocb_log_fn log;
     ocb_event_fn event;
     void *ctx;
-    bool answered_user, answered_password, answered_second;
     // Whether the login has started sending secrets, or been aborted for taking too long
     // before it did. Changed only by compare-and-swap from LOGIN_IDLE, so exactly one of
     // the two happens (see ocb_cancel_unless_answered).
@@ -63,11 +68,23 @@ static void progress_cb(void *priv, int level, const char *fmt, ...) {
                           !strncmp(fmt, "sleep %ds", 9)))
         s->event(s->ctx, OCB_RECONNECTING, NULL);
     if (level > PRG_INFO) return;
+    // String substitutions can carry server-controlled forms, cookies, or URL query values.
+    // Keep the static description and allow the numeric retry countdown.
     char buf[1024];
-    va_list ap;
-    va_start(ap, fmt);
-    vsnprintf(buf, sizeof buf, fmt, ap);
-    va_end(ap);
+    if (strstr(fmt, "%s") || strstr(fmt, "%.*s")) {
+        if (!strcmp(fmt, "%s\n")) return;
+        snprintf(buf, sizeof buf, "%s", fmt);
+        char *parameter = strchr(buf, '%');
+        if (parameter) {
+            while (parameter > buf && parameter[-1] == ' ') parameter--;
+            snprintf(parameter, sizeof buf - (size_t)(parameter - buf), " [details omitted]");
+        }
+    } else {
+        va_list ap;
+        va_start(ap, fmt);
+        vsnprintf(buf, sizeof buf, fmt, ap);
+        va_end(ap);
+    }
     if (level == PRG_ERR && !s->first_error[0]) {
         snprintf(s->first_error, sizeof s->first_error, "%s", buf);
         size_t n = strlen(s->first_error);
@@ -76,53 +93,22 @@ static void progress_cb(void *priv, int level, const char *fmt, ...) {
     logf_(s, level, "%s", buf);
 }
 
-// Answers each login field at most once, so a wrong password fails instead of
-// being retried (and can't lock the account).
 static int auth_form_cb(void *priv, struct oc_auth_form *form) {
     struct ocb_session *s = priv;
-    if (form->error) logf_(s, PRG_ERR, "Server: %s", form->error);
+    int idle = LOGIN_IDLE;
+    if (!__atomic_compare_exchange_n(&s->login_state, &idle, LOGIN_SENDING_SECRETS, false,
+                                     __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST) &&
+        idle != LOGIN_SENDING_SECRETS)
+        return OC_FORM_RESULT_CANCELLED;
+    int result = s->auth ? s->auth(s->ctx, form) : OC_FORM_RESULT_CANCELLED;
+    if (result == OC_FORM_RESULT_CANCELLED)
+        snprintf(s->auth_error, sizeof s->auth_error, "Sign-in cancelled or input required.");
+    return result;
+}
 
-    for (struct oc_form_opt *opt = form->opts; opt; opt = opt->next) {
-        if (opt->flags & OC_FORM_OPT_IGNORE) continue;
-        if (opt->type == OC_FORM_OPT_HIDDEN || opt->type == OC_FORM_OPT_SELECT) continue; // keep server defaults
-
-        const char *value = NULL;
-        bool *answered = NULL;
-        const char *what = opt->name ? opt->name : "?";
-        if (opt->type == OC_FORM_OPT_TEXT && opt->name && !strcmp(opt->name, "username")) {
-            value = s->user; answered = &s->answered_user;
-        } else if (opt->type == OC_FORM_OPT_PASSWORD && opt->name &&
-                   !strcmp(opt->name, "secondary_password")) {
-            value = s->second; answered = &s->answered_second;
-        } else if (opt->type == OC_FORM_OPT_PASSWORD && opt->name && !strcmp(opt->name, "password")) {
-            value = s->password; answered = &s->answered_password;
-        }
-
-        if (!value) {
-            snprintf(s->auth_error, sizeof s->auth_error, "The server asked for an unexpected field (%s).", what);
-            return OC_FORM_RESULT_CANCELLED;
-        }
-        if (*answered) {
-            snprintf(s->auth_error, sizeof s->auth_error,
-                     form->error ? "Login failed: %s" : "Login failed. Check your NetID and password.",
-                     form->error ? form->error : "");
-            return OC_FORM_RESULT_CANCELLED;
-        }
-        if (value != s->user) {
-            // About to send the password or the Duo answer: claim the login, unless the
-            // deadline already aborted it, in which case send nothing.
-            int idle = LOGIN_IDLE;
-            if (!__atomic_compare_exchange_n(&s->login_state, &idle, LOGIN_SENDING_SECRETS, false,
-                                             __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST) &&
-                idle != LOGIN_SENDING_SECRETS)
-                return OC_FORM_RESULT_CANCELLED;
-        }
-        *answered = true;
-        openconnect_set_option_value(opt, value);
-        logf_(s, PRG_INFO, "Answered %s", what);
-        if (value == s->second) logf_(s, PRG_INFO, "Waiting for Duo approval…");
-    }
-    return OC_FORM_RESULT_OK;
+static void stats_cb(void *priv, const struct oc_stats *stats) {
+    struct ocb_session *s = priv;
+    if (s->stats) s->stats(s->ctx, stats);
 }
 
 // OpenSSL on iOS has no CA store, so OpenConnect asks us. Verify the server's
@@ -143,13 +129,39 @@ static int validate_cert_cb(void *priv, const char *reason) {
     openconnect_free_peer_cert_chain(s->vpn, chain);
 
     // get_hostname() can return the resolved IP; the certificate is issued to the DNS name.
-    const char *hostname = openconnect_get_dnsname(s->vpn);
+    const char *hostname = s->sni ? s->sni : openconnect_get_dnsname(s->vpn);
     CFStringRef host = CFStringCreateWithCString(NULL, hostname ? hostname : "", kCFStringEncodingUTF8);
     SecPolicyRef policy = SecPolicyCreateSSL(true, host);
     SecTrustRef trust = NULL;
     CFErrorRef trustError = NULL;
     OSStatus created = CFArrayGetCount(certs) > 0
         ? SecTrustCreateWithCertificates(certs, policy, &trust) : errSecParam;
+    if (created == errSecSuccess && s->ca) {
+        FILE *file = fopen(s->ca, "rb");
+        X509 *cert = file ? PEM_read_X509(file, NULL, NULL, NULL) : NULL;
+        if (file && !cert) {
+            rewind(file);
+            cert = d2i_X509_fp(file, NULL);
+        }
+        if (file) fclose(file);
+        if (cert) {
+            unsigned char *bytes = NULL;
+            int length = i2d_X509(cert, &bytes);
+            CFDataRef der = length > 0 ? CFDataCreate(NULL, bytes, length) : NULL;
+            SecCertificateRef anchor = der ? SecCertificateCreateWithData(NULL, der) : NULL;
+            if (anchor) {
+                const void *values[] = { anchor };
+                CFArrayRef anchors = CFArrayCreate(NULL, values, 1, &kCFTypeArrayCallBacks);
+                SecTrustSetAnchorCertificates(trust, anchors);
+                SecTrustSetAnchorCertificatesOnly(trust, false);
+                CFRelease(anchors);
+                CFRelease(anchor);
+            }
+            if (der) CFRelease(der);
+            OPENSSL_free(bytes);
+            X509_free(cert);
+        }
+    }
     bool ok = created == errSecSuccess && SecTrustEvaluateWithError(trust, &trustError);
     char why[160] = "";
     if (trustError) {
@@ -161,6 +173,9 @@ static int validate_cert_cb(void *priv, const char *reason) {
     CFRelease(policy);
     if (host) CFRelease(host);
 
+    const char *fingerprint = openconnect_get_peer_cert_hash(s->vpn);
+    if (s->trust && hostname && fingerprint)
+        ok = s->trust(s->ctx, hostname, ok ? NULL : (why[0] ? why : (reason ? reason : "Certificate could not be verified.")), fingerprint) == 0;
     if (ok) logf_(s, PRG_INFO, "Server certificate verified by iOS");
     else {
         logf_(s, PRG_ERR, "Server certificate rejected (%s)", reason ? reason : "untrusted");
@@ -172,9 +187,8 @@ static int validate_cert_cb(void *priv, const char *reason) {
     return ok ? 0 : 1;
 }
 
-ocb_session *ocb_new(const char *server, const char *user, const char *password,
-                     const char *second_password, ocb_log_fn log,
-                     ocb_event_fn event, void *ctx) {
+ocb_session *ocb_new(const char *server, ocb_log_fn log, ocb_event_fn event,
+                      ocb_auth_fn auth, ocb_trust_fn trust, ocb_stats_fn stats, void *ctx) {
     static bool ssl_ready = false;
     if (!ssl_ready) {
         // A write to a connection the server or the network has reset raises SIGPIPE,
@@ -190,9 +204,9 @@ ocb_session *ocb_new(const char *server, const char *user, const char *password,
     struct ocb_session *s = calloc(1, sizeof *s);
     if (!s) return NULL;
     s->server = strdup(server);
-    s->user = strdup(user);
-    s->password = strdup(password);
-    s->second = strdup(second_password);
+    s->auth = auth;
+    s->trust = trust;
+    s->stats = stats;
     s->log = log;
     s->event = event;
     s->ctx = ctx;
@@ -202,7 +216,34 @@ ocb_session *ocb_new(const char *server, const char *user, const char *password,
     openconnect_set_reported_os(s->vpn, "apple-ios");
     openconnect_set_reconnected_handler(s->vpn, reconnected_cb);
     s->cmd_fd = openconnect_setup_cmd_pipe(s->vpn);
+    if (s->cmd_fd < 0) { ocb_free(s); return NULL; }
+    openconnect_set_stats_handler(s->vpn, stats_cb);
     return s;
+}
+
+int ocb_configure(ocb_session *s, bool dtls, bool pfs, bool xmlpost, int dpd,
+                  const char *sni, const char *os, const char *agent,
+                  const char *cert, const char *key, const char *ca, const char *token) {
+    s->dtls = dtls;
+    if (!dtls) openconnect_disable_dtls(s->vpn);
+    openconnect_set_pfs(s->vpn, pfs);
+    openconnect_set_xmlpost(s->vpn, xmlpost);
+    if (dpd > 0) openconnect_set_dpd(s->vpn, dpd);
+    if (*sni) {
+        s->sni = strdup(sni);
+        if (!s->sni || openconnect_set_sni(s->vpn, sni)) return -1;
+    }
+    if (*os && openconnect_set_reported_os(s->vpn, os)) return -1;
+    if (*agent && openconnect_set_useragent(s->vpn, agent)) return -1;
+    if (*cert && openconnect_set_client_cert(s->vpn, cert, *key ? key : NULL)) return -1;
+    if (*token && openconnect_set_token_mode(s->vpn, OC_TOKEN_MODE_TOTP, token)) return -1;
+    if (*ca && !(s->ca = strdup(ca))) return -1;
+    return 0;
+}
+
+void ocb_request_stats(ocb_session *s) {
+    const char command = OC_CMD_STATS;
+    if (s->cmd_fd >= 0) (void)write(s->cmd_fd, &command, 1);
 }
 
 int ocb_connect(ocb_session *s, char *err, size_t errlen) {
@@ -237,7 +278,7 @@ int ocb_connect(ocb_session *s, char *err, size_t errlen) {
         return -1;
     }
     // As openconnect's own client does: otherwise every reconnect retries DTLS.
-    if (openconnect_setup_dtls(s->vpn, 60)) {
+    if (s->dtls && openconnect_setup_dtls(s->vpn, 60)) {
         logf_(s, PRG_INFO, "DTLS unavailable; using TLS only");
         openconnect_disable_dtls(s->vpn);
     }
@@ -292,7 +333,7 @@ int ocb_resume(ocb_session *s, const char *url, const char *cookie, const char *
         return ret == -EPERM ? OCB_SESSION_ENDED : -1;
     }
     // As openconnect's own client does: otherwise every reconnect retries DTLS.
-    if (openconnect_setup_dtls(s->vpn, 60)) {
+    if (s->dtls && openconnect_setup_dtls(s->vpn, 60)) {
         logf_(s, PRG_INFO, "DTLS unavailable; using TLS only");
         openconnect_disable_dtls(s->vpn);
     }
@@ -421,19 +462,12 @@ void ocb_detach(ocb_session *s) {
     if (s && s->cmd_fd >= 0) (void)!write(s->cmd_fd, &cmd, 1);
 }
 
-static void wipe_free(char *p) {
-    if (!p) return;
-    memset_s(p, strlen(p), 0, strlen(p));
-    free(p);
-}
-
 void ocb_free(ocb_session *s) {
     if (!s) return;
     if (s->vpn) openconnect_vpninfo_free(s->vpn);
-    wipe_free(s->password);
-    wipe_free(s->second);
-    free(s->user);
     free(s->server);
+    free(s->ca);
+    free(s->sni);
     free(s->connect_url);
     free(s->pin_name);
     free(s->pin_ip);

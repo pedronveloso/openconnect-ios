@@ -14,7 +14,8 @@ struct ConnectAnytimeApp: App {
 // MARK: - Shortcuts, Siri, Action button
 
 struct ConnectVPNIntent: AppIntent {
-    static let title: LocalizedStringResource = "Connect NYU VPN"
+    static let title: LocalizedStringResource = "Connect VPN"
+    static let openAppWhenRun = true
     // Require Face ID / passcode when run from the lock screen or Siri on a locked phone.
     static let authenticationPolicy: IntentAuthenticationPolicy = .requiresAuthentication
     func perform() async throws -> some IntentResult {
@@ -25,7 +26,7 @@ struct ConnectVPNIntent: AppIntent {
 }
 
 struct DisconnectVPNIntent: AppIntent {
-    static let title: LocalizedStringResource = "Disconnect NYU VPN"
+    static let title: LocalizedStringResource = "Disconnect VPN"
     // Require Face ID / passcode when run from the lock screen or Siri on a locked phone.
     static let authenticationPolicy: IntentAuthenticationPolicy = .requiresAuthentication
     func perform() async throws -> some IntentResult {
@@ -36,7 +37,8 @@ struct DisconnectVPNIntent: AppIntent {
 }
 
 struct ToggleVPNIntent: AppIntent {
-    static let title: LocalizedStringResource = "Toggle NYU VPN"
+    static let title: LocalizedStringResource = "Toggle VPN"
+    static let openAppWhenRun = true
     // Require Face ID / passcode when run from the lock screen or Siri on a locked phone.
     static let authenticationPolicy: IntentAuthenticationPolicy = .requiresAuthentication
     func perform() async throws -> some IntentResult {

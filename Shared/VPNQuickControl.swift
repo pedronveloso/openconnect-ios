@@ -47,6 +47,7 @@ enum VPNQuickControl {
                 let over = m.isOnDemandEnabled && [.disconnected, .invalid].contains(c.status) && !SavedSessionItem.exists
                 if !over || ConnectIntent.disconnected { return await armIfConnected(m) }
             }
+            guard SavedSessionItem.exists else { throw NotSetUp() }
             // iOS disables this configuration whenever another VPN is used. The app's
             // Connect re-enables it on every save; the toggle has to as well.
             // Auto-connect stays off while connecting: with it on, iOS can hold other

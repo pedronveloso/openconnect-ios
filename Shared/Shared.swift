@@ -2,29 +2,22 @@ import Foundation
 import Security
 
 enum AppConfig {
-    static var buildDescription: String {
+    static var buildDescription: String { "ConnectAnytime \(versionDescription)" }
+
+    static var versionDescription: String {
         let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "unknown"
         let build = Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "unknown"
-        return "ConnectAnytime \(version) (build \(build))"
+        return "\(version) (build \(build))"
     }
 
-    static let defaultServer = "vpn.shanghai.nyu.edu"
-    static let tunnelBundleID = "com.muunkk.connectanytime.tunnel"
-    /// Answer to Cisco's "Second Password" prompt; sends a Duo push.
-    static let duoSecondPassword = "push"
+    static let tunnelBundleID = Bundle.main.object(forInfoDictionaryKey: "TunnelBundleID") as? String
+        ?? "com.muunkk.connectanytime.tunnel"
+    static let profileKey = "profile"
+    static let interactiveStartKey = "interactive"
     /// Start-tunnel option set by the app for user-initiated connects.
     static let manualStartKey = "manual"
     /// Control Center toggle identifier.
     static let controlKind = "com.muunkk.connectanytime.vpn"
-}
-
-/// The NetID password, shared between the app and the tunnel extension.
-/// Readable after first unlock so auto-connect works with the phone locked.
-enum SharedKeychain {
-    static func read() -> String? { KeychainItem.read("nyu") }
-    @discardableResult
-    static func save(_ password: String) -> Bool { KeychainItem.save(password, as: "nyu") }
-    static var hasPassword: Bool { read() != nil }
 }
 
 /// Whether you last turned the VPN off, from the app or Control Center. Until you
@@ -43,6 +36,13 @@ enum ConnectIntent {
 enum SavedSessionItem {
     static let account = "session"
     static var exists: Bool { KeychainItem.read(account) != nil }
+
+    static func clear(for profileID: UUID) {
+        struct Owner: Decodable { let profileID: UUID }
+        if KeychainItem.decode(Owner.self, from: account)?.profileID == profileID {
+            KeychainItem.delete(account)
+        }
+    }
 }
 
 /// Generic-password items in the Keychain group the app and its extensions share.
@@ -117,8 +117,8 @@ enum ActivityLog {
     nonisolated(unsafe) private static var pending: [String] = []
 
     /// Saved within a second, a burst of lines in one Keychain write.
-    static func add(_ line: String) {
-        let stamped = "\(Date().formatted(.dateTime.month(.twoDigits).day(.twoDigits).hour(.twoDigits(amPM: .omitted)).minute(.twoDigits).second(.twoDigits))) \(line)"
+    static func add(_ line: String, isError: Bool = false) {
+        let stamped = "\(Date().ISO8601Format()) \(isError ? "Error · " : "")\(line.replacingOccurrences(of: "\n", with: " "))"
         writes.async {
             pending.append(stamped)
             if pending.count == 1 { writes.asyncAfter(deadline: .now() + 1) { save() } }

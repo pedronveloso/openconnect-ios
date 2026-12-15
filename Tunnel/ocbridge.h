@@ -5,6 +5,7 @@
 
 #include <stdbool.h>
 #include <stddef.h>
+#include <openconnect.h>
 
 typedef struct ocb_session ocb_session;
 typedef void (*ocb_log_fn)(void *ctx, int level, const char *line);
@@ -30,14 +31,17 @@ typedef struct {
 enum { OCB_RECONNECTING, OCB_ATTEMPT, OCB_RECONNECTED };
 typedef void (*ocb_event_fn)(void *ctx, int event, const ocb_config *cfg);
 
-ocb_session *ocb_new(const char *server, const char *user, const char *password,
-                     const char *second_password, ocb_log_fn log,
-                     ocb_event_fn event, void *ctx);
+typedef int (*ocb_auth_fn)(void *ctx, struct oc_auth_form *form);
+typedef int (*ocb_trust_fn)(void *ctx, const char *host, const char *reason, const char *fingerprint);
+typedef void (*ocb_stats_fn)(void *ctx, const struct oc_stats *stats);
 
-/// Logs in (username, password, then second password for Duo) and opens the
-/// VPN session. Blocks until Duo is approved or rejected. 0 on success,
-/// OCB_UNREACHABLE if it failed before sending the password (so no Duo push was
-/// sent and trying again is safe), any other negative value on other failures.
+ocb_session *ocb_new(const char *server, ocb_log_fn log, ocb_event_fn event,
+                      ocb_auth_fn auth, ocb_trust_fn trust, ocb_stats_fn stats, void *ctx);
+int ocb_configure(ocb_session *s, bool dtls, bool pfs, bool xmlpost, int dpd,
+                  const char *sni, const char *os, const char *agent,
+                  const char *cert, const char *key, const char *ca, const char *token);
+void ocb_request_stats(ocb_session *s);
+
 #define OCB_UNREACHABLE (-3)
 int ocb_connect(ocb_session *s, char *err, size_t errlen);
 

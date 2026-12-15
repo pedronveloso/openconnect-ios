@@ -50,7 +50,201 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
     private var lastRejoin = Date.distantPast
     private var rejoinTries = 0
     private var server = ""
-    private var user = ""
+    private var profile = VPNProfile()
+    private var interactive = false
+    private var credentials = SavedCredentials()
+    private var savePassword = false
+    private var heldPassword: String?
+    private var trustOnce: [String: String] = [:]
+    private var prompt: TunnelPrompt?
+    private var answer: TunnelReply?
+    private var promptSignal: DispatchSemaphore?
+    private var snapshot: TunnelSnapshot?
+    private var rawReceived: UInt64 = 0
+    private var rawSent: UInt64 = 0
+    private var networkDeadline = DispatchTime.now()
+    private var credentialDirectory: URL?
+
+    override func handleAppMessage(_ messageData: Data, completionHandler: ((Data?) -> Void)?) {
+        let message = try? JSONDecoder().decode(TunnelMessage.self, from: messageData)
+        let reply: Data? = sessionLock.withLock {
+            switch message {
+            case .status:
+                if snapshot != nil, let session { ocb_request_stats(session) }
+                return try? JSONEncoder().encode(TunnelState(prompt: prompt, snapshot: snapshot))
+            case .answer(let response):
+                guard response.id == prompt?.id, answer == nil, !_stopping else { return nil }
+                answer = response
+                promptSignal?.signal()
+                return Data([1])
+            case nil: return nil
+            }
+        }
+        completionHandler?(reply)
+    }
+
+    private func ask(_ request: TunnelPrompt) -> TunnelReply? {
+        guard interactive, !stopping else { return nil }
+        let signal = DispatchSemaphore(value: 0)
+        let published = sessionLock.withLock {
+            guard !_stopping else { return false }
+            prompt = request
+            promptSignal = signal
+            return true
+        }
+        guard published else { return nil }
+        _ = signal.wait(timeout: .now() + 150)
+        return sessionLock.withLock {
+            defer {
+                answer = nil
+                prompt = nil
+                promptSignal = nil
+                networkDeadline = .now() + 100
+            }
+            return _stopping ? nil : answer
+        }
+    }
+
+    private func authenticate(_ form: UnsafeMutablePointer<oc_auth_form>) -> Int32 {
+        sessionLock.withLock { networkDeadline = .now() + 100 }
+        func string(_ value: UnsafeMutablePointer<CChar>?) -> String? {
+            value.map { String(cString: $0) }
+        }
+
+        let certificatePrompt = string(form.pointee.auth_id) == "openssl_ui" ||
+            string(form.pointee.auth_id)?.contains("passphrase") == true
+        var fields: [TunnelPrompt.Field] = []
+        var options: [String: UnsafeMutablePointer<oc_form_opt>] = [:]
+        var current = form.pointee.opts
+        while let option = current {
+            let opt = option.pointee
+            current = opt.next
+            guard opt.flags & UInt32(OC_FORM_OPT_IGNORE) == 0, let name = string(opt.name) else { continue }
+            let label = string(opt.label) ?? name
+            switch opt.type {
+            case OC_FORM_OPT_TEXT, OC_FORM_OPT_PASSWORD:
+                let secret = opt.type == OC_FORM_OPT_PASSWORD
+                let initial = certificatePrompt ? "" :
+                    name == "username" ? credentials.username : name == "password" ? credentials.password : ""
+                fields.append(.init(id: name, label: label, kind: secret ? .password : .text, value: initial))
+            case OC_FORM_OPT_SELECT:
+                let select = UnsafeMutableRawPointer(option).assumingMemoryBound(to: oc_form_opt_select.self).pointee
+                guard let choices = select.choices, select.nr_choices > 0 else { continue }
+                let items: [TunnelPrompt.Field.Choice] = (0..<Int(select.nr_choices)).compactMap { index in
+                    guard let choice = choices[index]?.pointee, let id = string(choice.name) else { return nil }
+                    return .init(id: id, label: string(choice.label) ?? id)
+                }
+                guard let first = items.first else { continue }
+                let preferred = credentials.groups[name] ?? string(opt._value)
+                let selected = items.first { $0.id == preferred } ?? first
+                fields.append(.init(id: name, label: label, kind: .choice, value: selected.id, choices: items))
+            default: continue
+            }
+            options[name] = option
+        }
+
+        let error = string(form.pointee.error)
+        let inputs = fields.filter { $0.kind != .choice }
+        let onlyUsername = !certificatePrompt && inputs.count == 1 && inputs[0].id == "username"
+        if onlyUsername, interactive, profile.batch != .silent {
+            fields.append(.init(id: "held-password", label: "Password", kind: .password, value: credentials.password))
+        }
+        if !certificatePrompt, inputs.count == 1, inputs[0].id == "password", error == nil,
+           let held = heldPassword, !held.isEmpty {
+            heldPassword = nil
+            guard let option = options["password"] else { return OC_FORM_RESULT_CANCELLED }
+            return openconnect_set_option_value(option, held) == 0 ? OC_FORM_RESULT_OK : OC_FORM_RESULT_CANCELLED
+        }
+        heldPassword = nil
+
+        if fields.isEmpty, error == nil, form.pointee.message == nil, form.pointee.banner == nil {
+            return OC_FORM_RESULT_OK
+        }
+        let defaults = Dictionary(fields.map { ($0.id, $0.value) }, uniquingKeysWith: { _, last in last })
+        let complete = fields.allSatisfy { !$0.value.isEmpty }
+        let reply: TunnelReply
+        if profile.batch != .interactive, complete, error == nil {
+            reply = .init(id: UUID(), fields: defaults, savePassword: savePassword)
+        } else {
+            let request = TunnelPrompt(title: "\(profile.name) login", banner: string(form.pointee.banner),
+                                       message: string(form.pointee.message), error: error, fields: fields)
+            guard profile.batch != .silent, let submitted = ask(request) else { return OC_FORM_RESULT_CANCELLED }
+            reply = submitted
+        }
+
+        if let group = form.pointee.authgroup_opt,
+           let name = string(group.pointee.form.name), let value = reply.fields[name],
+           let choices = group.pointee.choices,
+           let index = (0..<Int(group.pointee.nr_choices)).first(where: { string(choices[$0]?.pointee.name) == value }),
+           index != Int(form.pointee.authgroup_selection), let option = options[name] {
+            guard openconnect_set_option_value(option, value) == 0 else { return OC_FORM_RESULT_CANCELLED }
+            form.pointee.authgroup_selection = Int32(index)
+            credentials.groups[name] = value
+            return OC_FORM_RESULT_NEWGROUP
+        }
+        if !certificatePrompt {
+            if let username = reply.fields["username"] { credentials.username = username }
+            if let password = reply.fields["password"] ?? reply.fields["held-password"] {
+                credentials.password = password
+                savePassword = reply.savePassword
+            }
+        }
+        if onlyUsername { heldPassword = reply.fields["held-password"] }
+        for field in fields {
+            guard let option = options[field.id], let value = reply.fields[field.id] else { continue }
+            if field.kind == .choice { credentials.groups[field.id] = value }
+            guard openconnect_set_option_value(option, value) == 0 else { return OC_FORM_RESULT_CANCELLED }
+        }
+        return OC_FORM_RESULT_OK
+    }
+
+    private func trust(host: String, reason: String?, fingerprint: String) -> Int32 {
+        if let accepted = trustOnce[host], accepted == fingerprint { return 0 }
+        let key = host.lowercased()
+        var pins = KeychainItem.decode([String: String].self, from: profile.pinKey) ?? [:]
+        let stored = pins[key]
+        if stored == fingerprint || (stored == nil && reason == nil) { return 0 }
+        let prompt = TunnelPrompt(title: "Certificate warning", banner: nil,
+                                  message: "\(host) · \(reason ?? "The saved certificate has changed.")",
+                                  error: nil, fingerprint: fingerprint)
+        guard let selection = ask(prompt)?.trust else { return 1 }
+        if selection == "always" {
+            pins[key] = fingerprint
+            return KeychainItem.encode(pins, as: profile.pinKey) ? 0 : 1
+        }
+        if selection == "once" { trustOnce[host] = fingerprint; return 0 }
+        return 1
+    }
+
+    private func credentialFile(_ name: String) throws -> String {
+        guard let encoded = KeychainItem.read(name),
+              let data = Data(base64Encoded: encoded) else { return "" }
+        if credentialDirectory == nil {
+            let folder = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false,
+                                                    attributes: [.protectionKey: FileProtectionType.completeUntilFirstUserAuthentication])
+            credentialDirectory = folder
+        }
+        guard let directory = credentialDirectory else { throw CocoaError(.fileWriteUnknown) }
+        let target = directory.appending(path: name)
+        try data.write(to: target, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
+        return target.path
+    }
+
+    private func configure(_ session: OpaquePointer) -> Bool {
+        let advanced = profile.advanced
+        let prefix = profile.id.uuidString
+        do {
+            let cert = try credentialFile(prefix + ".certificate")
+            let key = try credentialFile(prefix + ".key")
+            let ca = try credentialFile(prefix + ".ca")
+            let token = profile.useTOTP ? KeychainItem.read(profile.tokenKey) : nil
+            return ocb_configure(session, advanced.dtls, advanced.pfs, !advanced.legacyAuth, Int32(advanced.dpd) ?? 0,
+                                 advanced.sni, advanced.reportedOS, advanced.userAgent, cert, key, ca, token ?? "") == 0
+        } catch {
+            return false
+        }
+    }
     /// iOS's tunnel interface, kept across rejoins. -1 until the tunnel is up.
     private var tunFD: Int32 = -1
     /// Why we ended the connection, when it's our doing rather than OpenConnect's.
@@ -77,12 +271,18 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         }
         let manual = options?[AppConfig.manualStartKey] != nil
         guard let proto = protocolConfiguration as? NETunnelProviderProtocol,
-              let user = proto.username, !user.isEmpty else {
-            return done(failure("Open ConnectAnytime and enter your NetID."))
+              let data = proto.providerConfiguration?[AppConfig.profileKey] as? Data,
+              let profile = try? JSONDecoder().decode(VPNProfile.self, from: data),
+              let server = VPNProfile.address(profile.server) else {
+            return done(failure("Open ConnectAnytime and choose a VPN profile."))
         }
-        let server = proto.serverAddress ?? AppConfig.defaultServer
+        self.profile = profile
         self.server = server
-        self.user = user
+        self.interactive = options?[AppConfig.interactiveStartKey] != nil
+        if profile.rememberCredentials {
+            credentials = KeychainItem.decode(SavedCredentials.self, from: profile.credentialKey) ?? .init()
+        }
+        savePassword = !credentials.password.isEmpty
         let saved = savedSession()
         // One saved for another NetID or server, before you changed it: no use now.
         if saved == nil, SessionStore.load() != nil { SessionStore.clear() }
@@ -117,7 +317,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                         SessionStore.clear()
                         break
                     }
-                    if manual { break } // log in instead
+                    if self.interactive { break } // log in instead
                     // Keep the session: iOS tries again later.
                     guard attempt < 4, self.sleepUnlessStopping(Double(attempt) * 5) else {
                         return done(self.failure(self.stopping ? "Cancelled." : String(cString: err)))
@@ -131,20 +331,22 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                 if saved == nil, KeychainItem.isLocked(SavedSessionItem.account) {
                     return done(self.failure("Unlock your iPhone to reconnect the VPN."))
                 }
-                if let refusal = Self.loginRefusal(manual: manual) { return done(self.failure(refusal)) }
-                guard let password = SharedKeychain.read() else {
-                    return done(self.failure("Open ConnectAnytime and save your password."))
+                guard self.interactive else {
+                    return done(self.failure("The VPN session has ended. Open ConnectAnytime to sign in."))
                 }
-                // A network just joined, such as another iPhone's hotspot, can take a few
-                // seconds to carry traffic. If the server wasn't reached, the password
-                // wasn't sent and there was no Duo push, so try again before failing.
                 for attempt in 1... {
-                    guard let s = self.newSession(server: server, user: user, password: password) else {
-                        return done(self.failure(self.stopping ? "Cancelled." : "Couldn't start the VPN client."))
+                    guard let s = self.newSession(server: server) else {
+                        return done(self.failure(self.stopping ? "Cancelled." : "Couldn't start the VPN client with these settings."))
                     }
                     let (result, timedOut) = self.connectWithDeadline(s, err: &err)
                     if result == 0 {
                         session = s
+                        if self.profile.rememberCredentials {
+                            if !self.savePassword { self.credentials.password = "" }
+                            KeychainItem.encode(self.credentials, as: self.profile.credentialKey)
+                        }
+                        self.credentials = .init()
+                        self.heldPassword = nil
                         break
                     }
                     self.finishSession()
@@ -176,7 +378,8 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                 self.finishSession()
                 return done(self.failure("The server didn't send tunnel settings."))
             }
-            let settings = Self.networkSettings(cfg, server: server)
+            let settings = Self.networkSettings(cfg, server: server, routing: self.profile.routing)
+            let address = [cfg.addr, cfg.addr6].compactMap { $0.map { String(cString: $0) } }.joined(separator: " · ")
             let key = String(cString: cfg.key)
             ocb_config_free(&cfg)
 
@@ -190,6 +393,9 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                 guard fd >= 0 else {
                     self.queue.async { self.finishSession() }
                     return done(self.failure("Couldn't find the tunnel interface."))
+                }
+                self.sessionLock.withLock {
+                    self.snapshot = TunnelSnapshot(address: address, connectedAt: Date())
                 }
                 self.log("Connected")
                 self.sessionLock.withLock { if !self._stopping { RunMarker.set() } } // see stopTunnel
@@ -211,11 +417,16 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         log("Stopping (\(Self.describe(reason))\(logOut ? "" : ", keeping the session"))")
         sessionLock.withLock {
             _stopping = true
+            promptSignal?.signal()
             _logOutOnStop = logOut
             if let s = session { logOut ? ocb_cancel(s) : ocb_detach(s) }
             RunMarker.clear() // under the lock, so startTunnel can't set it again after
         }
         if logOut { SessionStore.clear() }
+        queue.async {
+            if let folder = self.credentialDirectory { try? FileManager.default.removeItem(at: folder) }
+            self.credentialDirectory = nil
+        }
         ActivityLog.flush()
         completionHandler()
         VPNQuickControl.reloadControl()
@@ -225,17 +436,17 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
 
     /// A new OpenConnect session, set as the current one. Nil if creating it failed
     /// or the tunnel is already stopping.
-    private func newSession(server: String, user: String, password: String) -> OpaquePointer? {
+    private func newSession(server: String) -> OpaquePointer? {
         let ctx = Unmanaged.passUnretained(self).toOpaque()
-        guard let s = ocb_new(server, user, password, AppConfig.duoSecondPassword, { ctx, _, line in
+        guard let s = ocb_new(server, { ctx, level, line in
             guard let ctx, let line else { return }
-            Unmanaged<PacketTunnelProvider>.fromOpaque(ctx).takeUnretainedValue().log(String(cString: line))
+            Unmanaged<PacketTunnelProvider>.fromOpaque(ctx).takeUnretainedValue().log(String(cString: line), isError: level == 0)
         }, { ctx, event, cfg in
             guard let ctx else { return }
             let provider = Unmanaged<PacketTunnelProvider>.fromOpaque(ctx).takeUnretainedValue()
             // cfg is only valid during this call.
             let config = cfg.map { (String(cString: $0.pointee.key),
-                                    PacketTunnelProvider.networkSettings($0.pointee, server: provider.server)) }
+                                    PacketTunnelProvider.networkSettings($0.pointee, server: provider.server, routing: provider.profile.routing)) }
             provider.queue.async {
                 switch Int(event) {
                 case Int(OCB_ATTEMPT): provider.reconnecting(attempt: true)
@@ -243,7 +454,28 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                 default: provider.reconnecting()
                 }
             }
+        }, { ctx, form in
+            guard let ctx, let form else { return OC_FORM_RESULT_CANCELLED }
+            return Unmanaged<PacketTunnelProvider>.fromOpaque(ctx).takeUnretainedValue().authenticate(form)
+        }, { ctx, host, reason, fingerprint in
+            guard let ctx, let host, let fingerprint else { return 1 }
+            return Unmanaged<PacketTunnelProvider>.fromOpaque(ctx).takeUnretainedValue().trust(
+                host: String(cString: host), reason: reason.map { String(cString: $0) },
+                fingerprint: String(cString: fingerprint))
+        }, { ctx, stats in
+            guard let ctx, let stats else { return }
+            let provider = Unmanaged<PacketTunnelProvider>.fromOpaque(ctx).takeUnretainedValue()
+            provider.sessionLock.withLock {
+                let received = stats.pointee.rx_bytes
+                let sent = stats.pointee.tx_bytes
+                provider.snapshot?.received += received >= provider.rawReceived ? received - provider.rawReceived : received
+                provider.snapshot?.sent += sent >= provider.rawSent ? sent - provider.rawSent : sent
+                provider.rawReceived = received
+                provider.rawSent = sent
+            }
         }, ctx) else { return nil }
+        guard configure(s) else { ocb_free(s); return nil }
+        sessionLock.withLock { rawReceived = 0; rawSent = 0 }
         // Checked under the lock stopTunnel takes, so a stop can't slip in between and
         // leave this session running, say waiting for Duo.
         let stopped = sessionLock.withLock {
@@ -254,17 +486,17 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         return stopped ? nil : s
     }
 
-    /// The session from the last login, if it's for this server and NetID.
+    /// The session from the last login, scoped to the saved profile and endpoint.
     private func savedSession() -> SavedSession? {
-        SessionStore.load().flatMap { $0.server == server && $0.user == user ? $0 : nil }
+        SessionStore.load().flatMap { $0.server == server && $0.profileID == profile.id ? $0 : nil }
     }
 
     /// Keeps what rejoining `s` takes. A rejoin keeps the login's address: on an
     /// IPv6-only network it would read as a translated one.
     private func saveSession(_ s: OpaquePointer, rejoined: SavedSession?) {
         guard let url = ocb_session_url(s), let cookie = ocb_session_cookie(s) else { return }
-        SessionStore.save(.init(server: server, user: user,
-                                url: String(cString: url), cookie: String(cString: cookie),
+        SessionStore.save(.init(server: server, url: String(cString: url), cookie: String(cString: cookie),
+                                profileID: profile.id,
                                 dnsName: rejoined?.dnsName ?? ocb_session_dnsname(s).map { String(cString: $0) },
                                 ip: rejoined?.ip ?? ocb_session_ip(s).map { String(cString: $0) }))
     }
@@ -274,7 +506,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
     /// longer has the session). A connect or TLS handshake has no timeout of its own,
     /// so an attempt that hangs is aborted after 30 s. Blocks; call on `queue`.
     private func resume(_ saved: SavedSession, err: inout [CChar]) -> (OpaquePointer?, Int32) {
-        guard let s = newSession(server: server, user: user, password: "") else { return (nil, -1) }
+        guard let s = newSession(server: server) else { return (nil, -1) }
         let token = UUID()
         sessionLock.withLock { _resumeToken = token }
         // After 30 s, and every second after that until ocb_resume returns: one abort may
@@ -303,16 +535,15 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         return (nil, result)
     }
 
-    /// Logs in on `s` (ocb_connect). Reaching the server has no timeout of its own, and a
-    /// network that drops traffic, say a hotspot whose phone has no signal, would hang it
-    /// until you tap Disconnect. So it's aborted if it hasn't sent the password within
-    /// 20 s, failing with OCB_UNREACHABLE (safe to retry). Once the password is sent the
-    /// server waits for Duo, which gives up after about a minute, so it's only aborted
-    /// after 3 minutes; `timedOut` is then true, and it mustn't be retried: that would
-    /// send another Duo push. Blocks; call on `queue`.
+    /// Bound network waits without counting time spent presenting a form or certificate.
+    /// Once a form arrives, timeouts fail the attempt without replaying the login.
     private func connectWithDeadline(_ s: OpaquePointer, err: inout [CChar]) -> (Int32, timedOut: Bool) {
         let token = UUID()
-        sessionLock.withLock { _loginToken = token; _loginTimedOut = false }
+        sessionLock.withLock {
+            _loginToken = token
+            _loginTimedOut = false
+            networkDeadline = .now() + 20
+        }
         let start = DispatchTime.now()
         // After 20 s, and every second after that until ocb_connect returns.
         let timer = DispatchSource.makeTimerSource(queue: .global())
@@ -320,11 +551,11 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         var logged = false
         timer.setEventHandler { [weak self] in
             guard let self else { return timer.cancel() }
-            let late = DispatchTime.now() >= start + 180
             let (current, aborted) = self.sessionLock.withLock {
                 guard self._loginToken == token, let s = self.session else { return (false, false) }
+                guard self.prompt == nil, DispatchTime.now() >= self.networkDeadline else { return (true, false) }
                 if ocb_cancel_unless_answered(s) { return (true, true) } // password not sent
-                if late, !self._loginTimedOut {
+                if !self._loginTimedOut {
                     self._loginTimedOut = true
                     ocb_cancel(s) // no cookie yet, so nothing to log out of
                 }
@@ -335,7 +566,6 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                 self.log("The VPN server didn't answer within 20 s")
                 logged = true
             }
-            if late { timer.cancel() }
         }
         timer.resume()
         defer { timer.cancel() }
@@ -344,7 +574,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
             _loginToken = nil
             return _loginTimedOut
         }
-        if timedOut { log("No answer from the VPN server for 3 minutes during the login") }
+        if timedOut { log("The VPN server timed out during sign-in", isError: true) }
         return (result, timedOut && result != 0)
     }
 
@@ -356,16 +586,6 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
             Thread.sleep(forTimeInterval: 0.25)
         }
         return !stopping
-    }
-
-    /// Why this start mustn't log in, or nil if it may. Logging in sends a Duo push, so
-    /// like Cisco's client only a connect you asked for does it. An automatic one can't
-    /// work anyway: while on-demand is starting the VPN, iOS holds other apps'
-    /// connections, so Duo's approval would wait for the VPN that's waiting for it.
-    private static func loginRefusal(manual: Bool) -> String? {
-        // Turning the VPN on in iOS Settings looks the same as an automatic start (no
-        // options), so it only rejoins too.
-        manual ? nil : "The VPN session has ended. Tap Connect in ConnectAnytime to log in again."
     }
 
     /// Whether this stop is someone turning the VPN off, as opposed to iOS stopping it
@@ -441,6 +661,8 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         applyingSettings = false
         tunFD = -1
         freeSession()
+        if let folder = credentialDirectory { try? FileManager.default.removeItem(at: folder) }
+        credentialDirectory = nil
     }
 
     /// Runs the tunnel on `s` until it ends, then rejoins the session on a new one.
@@ -514,7 +736,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         log("Rejoined the session")
         var cfg = ocb_config()
         let config = ocb_get_config(s, &cfg) == 0
-            ? cfg.key.map { (key: String(cString: $0), settings: Self.networkSettings(cfg, server: server)) } : nil
+            ? cfg.key.map { (key: String(cString: $0), settings: Self.networkSettings(cfg, server: server, routing: self.profile.routing)) } : nil
         ocb_config_free(&cfg)
         reconnected(config) // as after OpenConnect's own reconnects: apply any new settings
         run(s)
@@ -617,7 +839,12 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         setTunnelNetworkSettings(want.settings) { error in
             self.queue.async {
                 self.applyingSettings = false
-                if error == nil { self.installedKey = want.key }
+                if error == nil {
+                    self.installedKey = want.key
+                    let addresses = (want.settings.ipv4Settings?.addresses ?? []) +
+                        (want.settings.ipv6Settings?.addresses ?? []).filter { $0 != "fd00:ca::1" }
+                    self.sessionLock.withLock { self.snapshot?.address = addresses.joined(separator: " · ") }
+                }
                 guard let s = self.session else { return } // between connections: the rejoin applies its own
                 if let newer = self.wanted, newer.epoch != want.epoch || newer.key != want.key {
                     return self.applyWantedSettings() // the server sent newer settings meanwhile
@@ -692,7 +919,8 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
     /// works like a password until the session ends. Cleared on logout and once the
     /// server ends the session.
     private struct SavedSession: Codable {
-        let server, user, url, cookie: String
+        let server, url, cookie: String
+        let profileID: UUID
         let dnsName, ip: String? // the server's name and the address the session is on
     }
 
@@ -717,51 +945,61 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
     }
 
     private func failure(_ message: String) -> NSError {
-        log("Failed: \(message)")
+        log("Failed: \(message)", isError: true)
         ActivityLog.flush() // iOS may end this process right after
         return NSError(domain: "ConnectAnytime", code: 1, userInfo: [NSLocalizedDescriptionKey: message])
     }
 
     /// OpenConnect's INFO-level messages and our own; never contains typed input.
-    private func log(_ message: String) {
+    private func log(_ message: String, isError: Bool = false) {
         logger.log("\(message, privacy: .public)")
         // Not the retry countdowns, which would push out what led up to them.
-        if !message.hasPrefix("sleep ") { ActivityLog.add(message) }
+        if !message.hasPrefix("sleep ") { ActivityLog.add(message, isError: isError) }
+        else if KeychainItem.read("verbose-diagnostics") == "1" { ActivityLog.add(message) }
     }
 
-    private static func networkSettings(_ cfg: ocb_config, server: String) -> NEPacketTunnelNetworkSettings {
+    private static func networkSettings(_ cfg: ocb_config, server: String, routing: VPNProfile.Routing) -> NEPacketTunnelNetworkSettings {
         func str(_ p: UnsafeMutablePointer<CChar>?) -> String? { p.map { String(cString: $0) } }
         func lines(_ p: UnsafeMutablePointer<CChar>?) -> [String] {
             (str(p) ?? "").split(separator: "\n").map(String.init)
         }
 
         let settings = NEPacketTunnelNetworkSettings(tunnelRemoteAddress: str(cfg.gateway) ?? server)
+        let custom = routing.custom ? routing.routes : nil
         let includes = lines(cfg.split_includes)
-        let tunnelAll = includes.isEmpty
+        let tunnelAll = custom == nil && includes.isEmpty
+        let dns = [cfg.dns.0, cfg.dns.1, cfg.dns.2].compactMap(str)
+        let dnsRoutes = custom != nil && routing.vpnDNS ? dns.compactMap(VPNSubnet.init) : []
+        let selected = (custom ?? []) + dnsRoutes
+        func v6Route(_ subnet: VPNSubnet) -> NEIPv6Route {
+            NEIPv6Route(destinationAddress: subnet.address, networkPrefixLength: NSNumber(value: subnet.prefix))
+        }
 
         let v4 = NEIPv4Settings(addresses: [str(cfg.addr) ?? "0.0.0.0"], subnetMasks: [str(cfg.netmask) ?? "255.255.255.255"])
-        v4.includedRoutes = tunnelAll ? [.default()] : includes.compactMap(ipv4Route)
-        v4.excludedRoutes = lines(cfg.split_excludes).compactMap(ipv4Route)
+        v4.includedRoutes = tunnelAll ? [.default()] : custom == nil ? includes.compactMap(ipv4Route) :
+            selected.filter { !$0.ipv6 }.compactMap { ipv4Route("\($0.address)/\($0.prefix)") }
+        v4.excludedRoutes = custom == nil ? lines(cfg.split_excludes).compactMap(ipv4Route) : []
         settings.ipv4Settings = v4
 
         if let a6 = str(cfg.addr6), let slash = a6.firstIndex(of: "/"), let len = Int(a6[a6.index(after: slash)...]) {
             let v6 = NEIPv6Settings(addresses: [String(a6[..<slash])], networkPrefixLengths: [NSNumber(value: len)])
-            v6.includedRoutes = tunnelAll ? [.default()] : []
+            let routes = custom == nil ? includes.compactMap(VPNSubnet.init) : selected
+            v6.includedRoutes = tunnelAll ? [.default()] : routes.filter(\.ipv6).map(v6Route)
+            if custom == nil { v6.excludedRoutes = lines(cfg.split_excludes).compactMap(VPNSubnet.init).filter(\.ipv6).map(v6Route) }
             settings.ipv6Settings = v6
-        } else if tunnelAll {
+        } else if tunnelAll || selected.contains(where: \.ipv6) {
             // No IPv6 on the VPN. Route IPv6 into the tunnel anyway so it's dropped,
             // as Cisco does ("Drop All Traffic"), instead of leaking around the VPN.
             let v6 = NEIPv6Settings(addresses: ["fd00:ca::1"], networkPrefixLengths: [128])
-            v6.includedRoutes = [.default()]
+            v6.includedRoutes = tunnelAll ? [.default()] : selected.filter(\.ipv6).map(v6Route)
             settings.ipv6Settings = v6
         }
 
-        let dns = [cfg.dns.0, cfg.dns.1, cfg.dns.2].compactMap(str)
-        if !dns.isEmpty {
+        if !dns.isEmpty, custom == nil || routing.vpnDNS {
             let d = NEDNSSettings(servers: dns)
             if let domain = str(cfg.domain) { d.searchDomains = domain.split(separator: " ").map(String.init) }
             let splitDNS = lines(cfg.split_dns)
-            d.matchDomains = tunnelAll ? [""] : (splitDNS.isEmpty ? d.searchDomains : splitDNS)
+            d.matchDomains = tunnelAll || custom != nil ? [""] : (splitDNS.isEmpty ? d.searchDomains : splitDNS)
             settings.dnsSettings = d
         }
         if cfg.mtu > 0 { settings.mtu = NSNumber(value: cfg.mtu) }
